@@ -35,6 +35,8 @@ extern uint32_t sram;
 #define reg_spictrl (*(volatile uint32_t*)0x02000000)
 #define reg_uart_clkdiv (*(volatile uint32_t*)0x02000004)
 #define reg_uart_data (*(volatile uint32_t*)0x02000008)
+#define reg_count_instr_lo (*(volatile uint32_t*)0x0200000c)
+#define reg_count_instr_hi (*(volatile uint32_t*)0x02000010)
 #define reg_leds (*(volatile uint32_t*)0x03000000)
 
 // --------------------------------------------------------
@@ -686,6 +688,12 @@ void main()
 	print("Total memory: ");
 	print_dec(MEM_TOTAL / 1024);
 	print(" KiB\n");
+	print("\n");
+
+	print("Retired instructions: 0x");
+	print_hex(reg_count_instr_hi, 8);
+	print_hex(reg_count_instr_lo, 8);
+	print("\n");
 	print("\n");
 
 	//cmd_memtest(); // test overwrites bss and data memory

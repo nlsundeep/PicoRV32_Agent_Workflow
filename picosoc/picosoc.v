@@ -124,12 +124,18 @@ module picosoc (
 	wire [31:0] simpleuart_reg_dat_do;
 	wire        simpleuart_reg_dat_wait;
 
+	wire        count_instr_lo_sel = mem_valid && (mem_addr == 32'h 0200_000c);
+	wire        count_instr_hi_sel = mem_valid && (mem_addr == 32'h 0200_0010);
+	wire [63:0] cpu_count_instr;
+
 	assign mem_ready = (iomem_valid && iomem_ready) || spimem_ready || ram_ready || spimemio_cfgreg_sel ||
-			simpleuart_reg_div_sel || (simpleuart_reg_dat_sel && !simpleuart_reg_dat_wait);
+			simpleuart_reg_div_sel || (simpleuart_reg_dat_sel && !simpleuart_reg_dat_wait) ||
+			count_instr_lo_sel || count_instr_hi_sel;
 
 	assign mem_rdata = (iomem_valid && iomem_ready) ? iomem_rdata : spimem_ready ? spimem_rdata : ram_ready ? ram_rdata :
 			spimemio_cfgreg_sel ? spimemio_cfgreg_do : simpleuart_reg_div_sel ? simpleuart_reg_div_do :
-			simpleuart_reg_dat_sel ? simpleuart_reg_dat_do : 32'h 0000_0000;
+			simpleuart_reg_dat_sel ? simpleuart_reg_dat_do : count_instr_lo_sel ? cpu_count_instr[31:0] :
+			count_instr_hi_sel ? cpu_count_instr[63:32] : 32'h 0000_0000;
 
 	picorv32 #(
 		.STACKADDR(STACKADDR),
@@ -153,7 +159,8 @@ module picosoc (
 		.mem_wdata   (mem_wdata  ),
 		.mem_wstrb   (mem_wstrb  ),
 		.mem_rdata   (mem_rdata  ),
-		.irq         (irq        )
+		.irq         (irq        ),
+		.count_instr (cpu_count_instr)
 	);
 
 	spimemio spimemio (

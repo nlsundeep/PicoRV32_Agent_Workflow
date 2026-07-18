@@ -52,6 +52,8 @@ and upload them to a connected iCEBreaker Board.
 | 0x02000000 .. 0x02000003 | SPI Flash Controller Config Register    |
 | 0x02000004 .. 0x02000007 | UART Clock Divider Register             |
 | 0x02000008 .. 0x0200000B | UART Send/Recv Data Register            |
+| 0x0200000C .. 0x0200000F | Retired Instruction Counter (low, RO)   |
+| 0x02000010 .. 0x02000013 | Retired Instruction Counter (high, RO)  |
 | 0x03000000 .. 0xFFFFFFFF | Memory mapped user peripherals          |
 
 Reading from the addresses in the internal SRAM region beyond the end of the
@@ -59,6 +61,12 @@ physical SRAM will read from the corresponding addresses in serial flash.
 
 Reading from the UART Send/Recv Data Register will return the last received
 byte, or -1 (all 32 bits set) when the receive buffer is empty.
+
+The Retired Instruction Counter registers expose the core-internal 64-bit
+`count_instr` counter (the same value read by the RDINSTRET instruction).
+Both registers are read-only; writes are ignored. Reading the two halves is
+not atomic — read high, then low, then high again and retry if the high
+words differ.
 
 The UART Clock Divider Register must be set to the system clock frequency
 divided by the baud rate.

@@ -156,7 +156,10 @@ module picorv32 #(
 
 	// Trace Interface
 	output reg        trace_valid,
-	output reg [35:0] trace_data
+	output reg [35:0] trace_data,
+
+	// Retired Instruction Counter
+	output reg [63:0] count_instr
 );
 	localparam integer irq_timer = 0;
 	localparam integer irq_ebreak = 1;
@@ -172,7 +175,7 @@ module picorv32 #(
 	localparam [35:0] TRACE_ADDR   = {4'b 0010, 32'b 0};
 	localparam [35:0] TRACE_IRQ    = {4'b 1000, 32'b 0};
 
-	reg [63:0] count_cycle, count_instr;
+	reg [63:0] count_cycle;
 	reg [31:0] reg_pc, reg_next_pc, reg_op1, reg_op2, reg_out;
 	reg [4:0] reg_sh;
 
