@@ -7,7 +7,12 @@
 
 `timescale 1 ns / 1 ps
 
-module testbench;
+module testbench #(
+	parameter [ 0:0] RV32F_TEST = 0,
+	parameter [ 0:0] RV32F_MEM_TEST = 0,
+	parameter [ 0:0] RV32F_MOVE_TEST = 0,
+	parameter [ 0:0] RV32F_SGNJ_TEST = 0
+);
 	reg clk = 1;
 	reg resetn = 0;
 	wire trap;
@@ -22,6 +27,14 @@ module testbench;
 		repeat (100) @(posedge clk);
 		resetn <= 1;
 		repeat (1000) @(posedge clk);
+		if (RV32F_TEST)
+			$display("RV32F CSR TEST TIMEOUT");
+		if (RV32F_MEM_TEST)
+			$display("RV32F MEM TEST TIMEOUT");
+		if (RV32F_MOVE_TEST)
+			$display("RV32F MOVE TEST TIMEOUT");
+		if (RV32F_SGNJ_TEST)
+			$display("RV32F SGNJ TEST TIMEOUT");
 		$finish;
 	end
 
@@ -45,6 +58,7 @@ module testbench;
 	end
 
 	picorv32 #(
+		.ENABLE_RV32F(RV32F_TEST || RV32F_MEM_TEST || RV32F_MOVE_TEST || RV32F_SGNJ_TEST)
 	) uut (
 		.clk         (clk        ),
 		.resetn      (resetn     ),
@@ -59,14 +73,118 @@ module testbench;
 	);
 
 	reg [31:0] memory [0:255];
+	integer i;
 
 	initial begin
-		memory[0] = 32'h 3fc00093; //       li      x1,1020
-		memory[1] = 32'h 0000a023; //       sw      x0,0(x1)
-		memory[2] = 32'h 0000a103; // loop: lw      x2,0(x1)
-		memory[3] = 32'h 00110113; //       addi    x2,x2,1
-		memory[4] = 32'h 0020a023; //       sw      x2,0(x1)
-		memory[5] = 32'h ff5ff06f; //       j       <loop>
+		for (i = 0; i < 256; i = i+1)
+			memory[i] = 0;
+		if (RV32F_MOVE_TEST) begin
+			memory[0] = 32'h 123450b7; //       lui     x1,0x12345
+			memory[1] = 32'h 67808093; //       addi    x1,x1,0x678
+			memory[2] = 32'h f00081d3; //       fmv.w.x f3,x1
+			memory[3] = 32'h e0018153; //       fmv.x.w x2,f3
+			memory[4] = 32'h 00100073; //       ebreak
+		end else if (RV32F_SGNJ_TEST) begin
+			memory[0] = 32'h 08000093; //       addi    x1,x0,128
+			memory[1] = 32'h 0000a087; //       flw     f1,0(x1)
+			memory[2] = 32'h 0040a107; //       flw     f2,4(x1)
+			memory[3] = 32'h 202081d3; //       fsgnj.s  f3,f1,f2
+			memory[4] = 32'h 20209253; //       fsgnjn.s f4,f1,f2
+			memory[5] = 32'h 2020a2d3; //       fsgnjx.s f5,f1,f2
+			memory[6] = 32'h 00100073; //       ebreak
+			memory[32] = 32'h 3f800000; // +1.0f
+			memory[33] = 32'h bf800000; // -1.0f
+		end else if (RV32F_MEM_TEST) begin
+			memory[0] = 32'h 08000093; //       addi    x1,x0,128
+			memory[1] = 32'h 0000a087; //       flw     f1,0(x1)
+			memory[2] = 32'h 0010a227; //       fsw     f1,4(x1)
+			memory[3] = 32'h 0040a107; //       flw     f2,4(x1)
+			memory[4] = 32'h 00100073; //       ebreak
+			memory[32] = 32'h deadbeef;
+		end else if (RV32F_TEST) begin
+			memory[0] = 32'h 01b00093; //       addi    x1,x0,27
+			memory[1] = 32'h 00109173; //       csrrw   x2,fflags,x1
+			memory[2] = 32'h 001021f3; //       csrrs   x3,fflags,x0
+			memory[3] = 32'h 00500213; //       addi    x4,x0,5
+			memory[4] = 32'h 002212f3; //       csrrw   x5,frm,x4
+			memory[5] = 32'h 00202373; //       csrrs   x6,frm,x0
+			memory[6] = 32'h 0ab00393; //       addi    x7,x0,171
+			memory[7] = 32'h 00339473; //       csrrw   x8,fcsr,x7
+			memory[8] = 32'h 003024f3; //       csrrs   x9,fcsr,x0
+			memory[9] = 32'h 00400513; //       addi    x10,x0,4
+			memory[10] = 32'h 001525f3; //      csrrs   x11,fflags,x10
+			memory[11] = 32'h 00102673; //      csrrs   x12,fflags,x0
+			memory[12] = 32'h 003026f3; //      csrrs   x13,fcsr,x0
+			memory[13] = 32'h 00100073; //      ebreak
+		end else begin
+			memory[0] = 32'h 3fc00093; //       li      x1,1020
+			memory[1] = 32'h 0000a023; //       sw      x0,0(x1)
+			memory[2] = 32'h 0000a103; // loop: lw      x2,0(x1)
+			memory[3] = 32'h 00110113; //       addi    x2,x2,1
+			memory[4] = 32'h 0020a023; //       sw      x2,0(x1)
+			memory[5] = 32'h ff5ff06f; //       j       <loop>
+		end
+	end
+
+	always @(posedge clk) begin
+		if (RV32F_SGNJ_TEST && trap) begin
+			// fsgnj.s  f3,f1,f2: sign from f2(-1.0), magnitude of f1(+1.0) => -1.0 = 0xbf800000
+			// fsgnjn.s f4,f1,f2: negated sign of f2(+1.0) applied to f1 => +1.0 = 0x3f800000
+			// fsgnjx.s f5,f1,f2: XOR of signs (0^1=1) applied to f1 => -1.0 = 0xbf800000
+			if (uut.fpuregs[3] !== 32'h bf800000 ||
+			    uut.fpuregs[4] !== 32'h 3f800000 ||
+			    uut.fpuregs[5] !== 32'h bf800000) begin
+				$display("RV32F SGNJ TEST FAILED");
+				$display("f3=%08x (exp bf800000) f4=%08x (exp 3f800000) f5=%08x (exp bf800000)",
+				         uut.fpuregs[3], uut.fpuregs[4], uut.fpuregs[5]);
+			end else begin
+				$display("RV32F SGNJ TEST PASSED");
+			end
+			$finish;
+		end
+		if (RV32F_MOVE_TEST && trap) begin
+			if (uut.cpuregs[1] !== 32'h 12345678 ||
+			    uut.cpuregs[2] !== 32'h 12345678 ||
+			    uut.fpuregs[3] !== 32'h 12345678) begin
+				$display("RV32F MOVE TEST FAILED");
+				$display("x1=%08x x2=%08x f3=%08x", uut.cpuregs[1], uut.cpuregs[2], uut.fpuregs[3]);
+			end else begin
+				$display("RV32F MOVE TEST PASSED");
+			end
+			$finish;
+		end
+		if (RV32F_MEM_TEST && trap) begin
+			if (uut.fpuregs[1] !== 32'h deadbeef ||
+			    uut.fpuregs[2] !== 32'h deadbeef ||
+			    memory[33] !== 32'h deadbeef) begin
+				$display("RV32F MEM TEST FAILED");
+				$display("f1=%08x f2=%08x mem[33]=%08x", uut.fpuregs[1], uut.fpuregs[2], memory[33]);
+			end else begin
+				$display("RV32F MEM TEST PASSED");
+			end
+			$finish;
+		end
+		if (RV32F_TEST && trap) begin
+			if (uut.cpuregs[2] !== 32'h 0000_0000 ||
+			    uut.cpuregs[3] !== 32'h 0000_001b ||
+			    uut.cpuregs[5] !== 32'h 0000_0000 ||
+			    uut.cpuregs[6] !== 32'h 0000_0005 ||
+			    uut.cpuregs[8] !== 32'h 0000_00bb ||
+			    uut.cpuregs[9] !== 32'h 0000_00ab ||
+			    uut.cpuregs[11] !== 32'h 0000_000b ||
+			    uut.cpuregs[12] !== 32'h 0000_000f ||
+			    uut.cpuregs[13] !== 32'h 0000_00af ||
+			    uut.fcsr_fflags !== 5'h0f ||
+			    uut.fcsr_frm !== 3'h5) begin
+				$display("RV32F CSR TEST FAILED");
+				$display("x2=%08x x3=%08x x5=%08x x6=%08x", uut.cpuregs[2], uut.cpuregs[3], uut.cpuregs[5], uut.cpuregs[6]);
+				$display("x8=%08x x9=%08x x11=%08x x12=%08x x13=%08x", uut.cpuregs[8], uut.cpuregs[9], uut.cpuregs[11], uut.cpuregs[12], uut.cpuregs[13]);
+				$display("fflags=%02x frm=%01x", uut.fcsr_fflags, uut.fcsr_frm);
+			end else begin
+				$display("RV32F CSR TEST PASSED");
+			end
+			$finish;
+		end
 	end
 
 	always @(posedge clk) begin

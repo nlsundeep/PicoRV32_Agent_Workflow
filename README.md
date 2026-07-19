@@ -263,6 +263,18 @@ This parameter internally enables PCPI and instantiates the `picorv32_pcpi_div`
 core that implements the `DIV[U]/REM[U]` instructions. The external PCPI
 interface only becomes functional when ENABLE_PCPI is set as well.
 
+#### ENABLE_RV32F (default = 0)
+
+Set this to 1 to enable a partial RV32F implementation. This adds the 32x32
+floating-point register file and the `fflags`/`frm`/`fcsr` CSRs, and implements
+the `FLW`, `FSW`, `FMV.X.W`, `FMV.W.X`, `FSGNJ.S`, `FSGNJN.S`, and `FSGNJX.S`
+instructions, plus `CSRRW`/`CSRRS` access to the FP CSRs.
+
+All other RV32F instructions (arithmetic, compares, conversions, and fused
+multiply-add) are decoded but still trap as illegal instructions. They can be
+implemented in software via the illegal instruction trap or in an external
+PCPI core.
+
 #### ENABLE_IRQ (default = 0)
 
 Set this to 1 to enable IRQs. (see "Custom Instructions for IRQ Handling" below

@@ -76,6 +76,7 @@ module picorv32 #(
 	parameter [ 0:0] ENABLE_MUL = 0,
 	parameter [ 0:0] ENABLE_FAST_MUL = 0,
 	parameter [ 0:0] ENABLE_DIV = 0,
+	parameter [ 0:0] ENABLE_RV32F = 0,
 	parameter [ 0:0] ENABLE_IRQ = 0,
 	parameter [ 0:0] ENABLE_IRQ_QREGS = 1,
 	parameter [ 0:0] ENABLE_IRQ_TIMER = 1,
@@ -201,6 +202,11 @@ module picorv32 #(
 	reg [31:0] irq_mask;
 	reg [31:0] irq_pending;
 	reg [31:0] timer;
+	reg [31:0] fpuregs [0:31];
+	reg [ 2:0] fcsr_frm;
+	reg [ 4:0] fcsr_fflags;
+
+	integer j;
 
 `ifndef PICORV32_REGS
 	reg [31:0] cpuregs [0:regfile_size-1];
@@ -213,6 +219,13 @@ module picorv32 #(
 		end
 	end
 `endif
+
+	initial begin
+		if (REGS_INIT_ZERO && ENABLE_RV32F) begin
+			for (j = 0; j < 32; j = j+1)
+				fpuregs[j] = 0;
+		end
+	end
 
 	task empty_statement;
 		// This task is used by the `assert directive in non-formal mode to
@@ -651,12 +664,18 @@ module picorv32 #(
 	reg instr_lb, instr_lh, instr_lw, instr_lbu, instr_lhu, instr_sb, instr_sh, instr_sw;
 	reg instr_addi, instr_slti, instr_sltiu, instr_xori, instr_ori, instr_andi, instr_slli, instr_srli, instr_srai;
 	reg instr_add, instr_sub, instr_sll, instr_slt, instr_sltu, instr_xor, instr_srl, instr_sra, instr_or, instr_and;
+	reg instr_flw, instr_fsw, instr_fop, instr_fmadd, instr_fmsub, instr_fnmsub, instr_fnmadd, instr_fcsr;
+	reg instr_fmv_x_w, instr_fmv_w_x;
+	reg instr_fsgnj, instr_fsgnjn, instr_fsgnjx;
+	reg instr_fcsr_csrrw, instr_fcsr_csrrs;
 	reg instr_rdcycle, instr_rdcycleh, instr_rdinstr, instr_rdinstrh, instr_ecall_ebreak, instr_fence;
 	reg instr_getq, instr_setq, instr_retirq, instr_maskirq, instr_waitirq, instr_timer;
 	wire instr_trap;
 
 	reg [regindex_bits-1:0] decoded_rd, decoded_rs1;
 	reg [4:0] decoded_rs2;
+	reg [4:0] decoded_frd;
+	reg [4:0] decoded_frs1;
 	reg [31:0] decoded_imm, decoded_imm_j;
 	reg decoder_trigger;
 	reg decoder_trigger_q;
@@ -681,11 +700,14 @@ module picorv32 #(
 
 	assign instr_trap = (CATCH_ILLINSN || WITH_PCPI) && !{instr_lui, instr_auipc, instr_jal, instr_jalr,
 			instr_beq, instr_bne, instr_blt, instr_bge, instr_bltu, instr_bgeu,
-			instr_lb, instr_lh, instr_lw, instr_lbu, instr_lhu, instr_sb, instr_sh, instr_sw,
+			instr_lb, instr_lh, instr_lw, instr_lbu, instr_lhu, instr_sb, instr_sh, instr_sw, instr_flw, instr_fsw,
 			instr_addi, instr_slti, instr_sltiu, instr_xori, instr_ori, instr_andi, instr_slli, instr_srli, instr_srai,
 			instr_add, instr_sub, instr_sll, instr_slt, instr_sltu, instr_xor, instr_srl, instr_sra, instr_or, instr_and,
 			instr_rdcycle, instr_rdcycleh, instr_rdinstr, instr_rdinstrh, instr_fence,
-			instr_getq, instr_setq, instr_retirq, instr_maskirq, instr_waitirq, instr_timer};
+			instr_fmv_x_w, instr_fmv_w_x,
+			instr_fsgnj, instr_fsgnjn, instr_fsgnjx,
+			instr_getq, instr_setq, instr_retirq, instr_maskirq, instr_waitirq, instr_timer,
+			instr_fcsr_csrrw, instr_fcsr_csrrs};
 
 	wire is_rdcycle_rdcycleh_rdinstr_rdinstrh;
 	assign is_rdcycle_rdcycleh_rdinstr_rdinstrh = |{instr_rdcycle, instr_rdcycleh, instr_rdinstr, instr_rdinstrh};
@@ -745,6 +767,17 @@ module picorv32 #(
 		if (instr_sra)      new_ascii_instr = "sra";
 		if (instr_or)       new_ascii_instr = "or";
 		if (instr_and)      new_ascii_instr = "and";
+
+		if (instr_flw)      new_ascii_instr = "flw";
+		if (instr_fsw)      new_ascii_instr = "fsw";
+		if (instr_fop)      new_ascii_instr = "fop";
+		if (instr_fmadd)    new_ascii_instr = "fmadd";
+		if (instr_fmsub)    new_ascii_instr = "fmsub";
+		if (instr_fnmsub)   new_ascii_instr = "fnmsub";
+		if (instr_fnmadd)   new_ascii_instr = "fnmadd";
+		if (instr_fcsr)     new_ascii_instr = "fcsr";
+		if (instr_fmv_x_w)  new_ascii_instr = "fmv.x.w";
+		if (instr_fmv_w_x)  new_ascii_instr = "fmv.w.x";
 
 		if (instr_rdcycle)  new_ascii_instr = "rdcycle";
 		if (instr_rdcycleh) new_ascii_instr = "rdcycleh";
@@ -885,6 +918,8 @@ module picorv32 #(
 			decoded_rd <= mem_rdata_latched[11:7];
 			decoded_rs1 <= mem_rdata_latched[19:15];
 			decoded_rs2 <= mem_rdata_latched[24:20];
+			decoded_frd <= mem_rdata_latched[11:7];
+			decoded_frs1 <= mem_rdata_latched[19:15];
 
 			if (mem_rdata_latched[6:0] == 7'b0001011 && mem_rdata_latched[31:25] == 7'b0000000 && ENABLE_IRQ && ENABLE_IRQ_QREGS)
 				decoded_rs1[regindex_bits-1] <= 1; // instr_getq
@@ -898,6 +933,8 @@ module picorv32 #(
 				decoded_rd <= 0;
 				decoded_rs1 <= 0;
 				decoded_rs2 <= 0;
+				decoded_frd <= 0;
+				decoded_frs1 <= 0;
 
 				{ decoded_imm_j[31:11], decoded_imm_j[4], decoded_imm_j[9:8], decoded_imm_j[10], decoded_imm_j[6],
 				  decoded_imm_j[7], decoded_imm_j[3:1], decoded_imm_j[5], decoded_imm_j[0] } <= $signed({mem_rdata_latched[12:2], 1'b0});
@@ -1079,6 +1116,34 @@ module picorv32 #(
 			instr_or    <= is_alu_reg_reg && mem_rdata_q[14:12] == 3'b110 && mem_rdata_q[31:25] == 7'b0000000;
 			instr_and   <= is_alu_reg_reg && mem_rdata_q[14:12] == 3'b111 && mem_rdata_q[31:25] == 7'b0000000;
 
+			instr_flw   <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b0000111 && mem_rdata_q[14:12] == 3'b010;
+			instr_fsw   <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b0100111 && mem_rdata_q[14:12] == 3'b010;
+			instr_fop   <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1010011 && mem_rdata_q[26:25] == 2'b00;
+			instr_fmadd <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1000011 && mem_rdata_q[26:25] == 2'b00;
+			instr_fmsub <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1000111 && mem_rdata_q[26:25] == 2'b00;
+			instr_fnmsub <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1001011 && mem_rdata_q[26:25] == 2'b00;
+			instr_fnmadd <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1001111 && mem_rdata_q[26:25] == 2'b00;
+			instr_fcsr  <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1110011 && mem_rdata_q[14:12] != 3'b000 && |{
+				mem_rdata_q[31:20] == 12'h001,
+				mem_rdata_q[31:20] == 12'h002,
+				mem_rdata_q[31:20] == 12'h003
+			};
+			instr_fmv_x_w <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1010011 && mem_rdata_q[31:25] == 7'b1110000 && mem_rdata_q[24:20] == 5'b00000 && mem_rdata_q[14:12] == 3'b000;
+			instr_fmv_w_x <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1010011 && mem_rdata_q[31:25] == 7'b1111000 && mem_rdata_q[24:20] == 5'b00000 && mem_rdata_q[14:12] == 3'b000;
+			instr_fsgnj   <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1010011 && mem_rdata_q[31:25] == 7'b0010000 && mem_rdata_q[14:12] == 3'b000;
+			instr_fsgnjn  <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1010011 && mem_rdata_q[31:25] == 7'b0010000 && mem_rdata_q[14:12] == 3'b001;
+			instr_fsgnjx  <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1010011 && mem_rdata_q[31:25] == 7'b0010000 && mem_rdata_q[14:12] == 3'b010;
+			instr_fcsr_csrrw <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1110011 && mem_rdata_q[14:12] == 3'b001 && |{
+				mem_rdata_q[31:20] == 12'h001,
+				mem_rdata_q[31:20] == 12'h002,
+				mem_rdata_q[31:20] == 12'h003
+			};
+			instr_fcsr_csrrs <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1110011 && mem_rdata_q[14:12] == 3'b010 && |{
+				mem_rdata_q[31:20] == 12'h001,
+				mem_rdata_q[31:20] == 12'h002,
+				mem_rdata_q[31:20] == 12'h003
+			};
+
 			instr_rdcycle  <= ((mem_rdata_q[6:0] == 7'b1110011 && mem_rdata_q[31:12] == 'b11000000000000000010) ||
 			                   (mem_rdata_q[6:0] == 7'b1110011 && mem_rdata_q[31:12] == 'b11000000000100000010)) && ENABLE_COUNTERS;
 			instr_rdcycleh <= ((mem_rdata_q[6:0] == 7'b1110011 && mem_rdata_q[31:12] == 'b11001000000000000010) ||
@@ -1125,11 +1190,13 @@ module picorv32 #(
 					decoded_imm <= decoded_imm_j;
 				|{instr_lui, instr_auipc}:
 					decoded_imm <= mem_rdata_q[31:12] << 12;
-				|{instr_jalr, is_lb_lh_lw_lbu_lhu, is_alu_reg_imm}:
+				instr_jalr || is_lb_lh_lw_lbu_lhu ||
+						(ENABLE_RV32F && mem_rdata_q[6:0] == 7'b0000111 && mem_rdata_q[14:12] == 3'b010) ||
+						is_alu_reg_imm:
 					decoded_imm <= $signed(mem_rdata_q[31:20]);
 				is_beq_bne_blt_bge_bltu_bgeu:
 					decoded_imm <= $signed({mem_rdata_q[31], mem_rdata_q[7], mem_rdata_q[30:25], mem_rdata_q[11:8], 1'b0});
-				is_sb_sh_sw:
+				is_sb_sh_sw || (ENABLE_RV32F && mem_rdata_q[6:0] == 7'b0100111 && mem_rdata_q[14:12] == 3'b010):
 					decoded_imm <= $signed({mem_rdata_q[31:25], mem_rdata_q[11:7]});
 				default:
 					decoded_imm <= 1'bx;
@@ -1164,6 +1231,22 @@ module picorv32 #(
 			instr_sra   <= 0;
 			instr_or    <= 0;
 			instr_and   <= 0;
+
+			instr_flw   <= 0;
+			instr_fsw   <= 0;
+			instr_fop   <= 0;
+			instr_fmadd <= 0;
+			instr_fmsub <= 0;
+			instr_fnmsub <= 0;
+			instr_fnmadd <= 0;
+			instr_fcsr  <= 0;
+			instr_fmv_x_w <= 0;
+			instr_fmv_w_x <= 0;
+			instr_fsgnj   <= 0;
+			instr_fsgnjn  <= 0;
+			instr_fsgnjx  <= 0;
+			instr_fcsr_csrrw <= 0;
+			instr_fcsr_csrrs <= 0;
 
 			instr_fence <= 0;
 		end
@@ -1210,7 +1293,9 @@ module picorv32 #(
 	reg latched_is_lu;
 	reg latched_is_lh;
 	reg latched_is_lb;
+	reg latched_is_flw;
 	reg [regindex_bits-1:0] latched_rd;
+	reg [4:0] latched_frd;
 
 	reg [31:0] current_pc;
 	assign next_pc = latched_store && latched_branch ? reg_out & ~1 : reg_next_pc;
@@ -1469,6 +1554,7 @@ module picorv32 #(
 			latched_is_lu <= 0;
 			latched_is_lh <= 0;
 			latched_is_lb <= 0;
+			latched_is_flw <= 0;
 			pcpi_valid <= 0;
 			pcpi_timeout <= 0;
 			irq_active <= 0;
@@ -1478,6 +1564,8 @@ module picorv32 #(
 			irq_state <= 0;
 			eoi <= 0;
 			timer <= 0;
+			fcsr_frm <= 0;
+			fcsr_fflags <= 0;
 			if (~STACKADDR) begin
 				latched_store <= 1;
 				latched_rd <= 2;
@@ -1535,7 +1623,9 @@ module picorv32 #(
 				latched_is_lu <= 0;
 				latched_is_lh <= 0;
 				latched_is_lb <= 0;
+				latched_is_flw <= 0;
 				latched_rd <= decoded_rd;
+				latched_frd <= decoded_frd;
 				latched_compr <= compressed_instr;
 
 				if (ENABLE_IRQ && ((decoder_trigger && !irq_active && !irq_delay && |(irq_pending & ~irq_mask)) || irq_state)) begin
@@ -1626,6 +1716,67 @@ module picorv32 #(
 								cpu_state <= cpu_state_trap;
 						end
 					end
+						|{instr_fmv_x_w, instr_fmv_w_x}: begin
+							if (instr_fmv_x_w) begin
+								latched_store <= 1;
+								reg_out <= fpuregs[decoded_frs1];
+								`debug($display("LD_RS1: %2d 0x%08x", decoded_frs1, fpuregs[decoded_frs1]);)
+								dbg_rs1val <= fpuregs[decoded_frs1];
+								dbg_rs1val_valid <= 1;
+							end else begin
+								`debug($display("LD_RS1: %2d 0x%08x", decoded_rs1, cpuregs_rs1);)
+								dbg_rs1val <= cpuregs_rs1;
+								dbg_rs1val_valid <= 1;
+								reg_out <= cpuregs_rs1;
+								fpuregs[decoded_frd] <= cpuregs_rs1;
+								latched_store <= 0;
+							end
+							cpu_state <= cpu_state_fetch;
+						end
+						|{instr_fcsr_csrrw, instr_fcsr_csrrs}: begin
+							latched_store <= 1;
+							`debug($display("LD_RS1: %2d 0x%08x", decoded_rs1, cpuregs_rs1);)
+							dbg_rs1val <= cpuregs_rs1;
+							dbg_rs1val_valid <= 1;
+							(* parallel_case, full_case *)
+							case (mem_rdata_q[31:20])
+								12'h001: begin
+									reg_out <= {27'b0, fcsr_fflags};
+									if (instr_fcsr_csrrw)
+										fcsr_fflags <= cpuregs_rs1[4:0];
+									else if (decoded_rs1)
+										fcsr_fflags <= fcsr_fflags | cpuregs_rs1[4:0];
+								end
+								12'h002: begin
+									reg_out <= {29'b0, fcsr_frm};
+									if (instr_fcsr_csrrw)
+										fcsr_frm <= cpuregs_rs1[2:0];
+									else if (decoded_rs1)
+										fcsr_frm <= fcsr_frm | cpuregs_rs1[2:0];
+								end
+								12'h003: begin
+									reg_out <= {24'b0, fcsr_frm, fcsr_fflags};
+									if (instr_fcsr_csrrw) begin
+										fcsr_frm <= cpuregs_rs1[7:5];
+										fcsr_fflags <= cpuregs_rs1[4:0];
+									end else if (decoded_rs1) begin
+										fcsr_frm <= fcsr_frm | cpuregs_rs1[7:5];
+										fcsr_fflags <= fcsr_fflags | cpuregs_rs1[4:0];
+									end
+								end
+							endcase
+							cpu_state <= cpu_state_fetch;
+						end
+						|{instr_fsgnj, instr_fsgnjn, instr_fsgnjx}: begin
+							(* parallel_case, full_case *)
+							case (1'b1)
+								instr_fsgnj:  fpuregs[decoded_frd] <= {fpuregs[decoded_rs2][31],                              fpuregs[decoded_frs1][30:0]};
+								instr_fsgnjn: fpuregs[decoded_frd] <= {~fpuregs[decoded_rs2][31],                             fpuregs[decoded_frs1][30:0]};
+								instr_fsgnjx: fpuregs[decoded_frd] <= {fpuregs[decoded_rs2][31] ^ fpuregs[decoded_frs1][31], fpuregs[decoded_frs1][30:0]};
+							endcase
+							latched_store <= 0;
+							cpu_state <= cpu_state_fetch;
+						end
 					ENABLE_COUNTERS && is_rdcycle_rdcycleh_rdinstr_rdinstrh: begin
 						(* parallel_case, full_case *)
 						case (1'b1)
@@ -1696,7 +1847,7 @@ module picorv32 #(
 						dbg_rs1val_valid <= 1;
 						cpu_state <= cpu_state_fetch;
 					end
-					is_lb_lh_lw_lbu_lhu && !instr_trap: begin
+					|{is_lb_lh_lw_lbu_lhu, instr_flw} && !instr_trap: begin
 						`debug($display("LD_RS1: %2d 0x%08x", decoded_rs1, cpuregs_rs1);)
 						reg_op1 <= cpuregs_rs1;
 						dbg_rs1val <= cpuregs_rs1;
@@ -1730,14 +1881,14 @@ module picorv32 #(
 						dbg_rs1val <= cpuregs_rs1;
 						dbg_rs1val_valid <= 1;
 						if (ENABLE_REGS_DUALPORT) begin
-							`debug($display("LD_RS2: %2d 0x%08x", decoded_rs2, cpuregs_rs2);)
+							`debug($display("LD_RS2: %2d 0x%08x", decoded_rs2, instr_fsw ? fpuregs[decoded_rs2] : cpuregs_rs2);)
 							reg_sh <= cpuregs_rs2;
-							reg_op2 <= cpuregs_rs2;
-							dbg_rs2val <= cpuregs_rs2;
+							reg_op2 <= instr_fsw ? fpuregs[decoded_rs2] : cpuregs_rs2;
+							dbg_rs2val <= instr_fsw ? fpuregs[decoded_rs2] : cpuregs_rs2;
 							dbg_rs2val_valid <= 1;
 							(* parallel_case *)
 							case (1'b1)
-								is_sb_sh_sw: begin
+								is_sb_sh_sw || instr_fsw: begin
 									cpu_state <= cpu_state_stmem;
 									mem_do_rinst <= 1;
 								end
@@ -1760,10 +1911,10 @@ module picorv32 #(
 			end
 
 			cpu_state_ld_rs2: begin
-				`debug($display("LD_RS2: %2d 0x%08x", decoded_rs2, cpuregs_rs2);)
+				`debug($display("LD_RS2: %2d 0x%08x", decoded_rs2, instr_fsw ? fpuregs[decoded_rs2] : cpuregs_rs2);)
 				reg_sh <= cpuregs_rs2;
-				reg_op2 <= cpuregs_rs2;
-				dbg_rs2val <= cpuregs_rs2;
+				reg_op2 <= instr_fsw ? fpuregs[decoded_rs2] : cpuregs_rs2;
+				dbg_rs2val <= instr_fsw ? fpuregs[decoded_rs2] : cpuregs_rs2;
 				dbg_rs2val_valid <= 1;
 
 				(* parallel_case *)
@@ -1787,7 +1938,7 @@ module picorv32 #(
 								cpu_state <= cpu_state_trap;
 						end
 					end
-					is_sb_sh_sw: begin
+					is_sb_sh_sw || instr_fsw: begin
 						cpu_state <= cpu_state_stmem;
 						mem_do_rinst <= 1;
 					end
@@ -1863,7 +2014,7 @@ module picorv32 #(
 						case (1'b1)
 							instr_sb: mem_wordsize <= 2;
 							instr_sh: mem_wordsize <= 1;
-							instr_sw: mem_wordsize <= 0;
+							instr_sw || instr_fsw: mem_wordsize <= 0;
 						endcase
 						if (ENABLE_TRACE) begin
 							trace_valid <= 1;
@@ -1888,11 +2039,12 @@ module picorv32 #(
 						case (1'b1)
 							instr_lb || instr_lbu: mem_wordsize <= 2;
 							instr_lh || instr_lhu: mem_wordsize <= 1;
-							instr_lw: mem_wordsize <= 0;
+							instr_lw || instr_flw: mem_wordsize <= 0;
 						endcase
 						latched_is_lu <= is_lbu_lhu_lw;
 						latched_is_lh <= instr_lh;
 						latched_is_lb <= instr_lb;
+						latched_is_flw <= instr_flw;
 						if (ENABLE_TRACE) begin
 							trace_valid <= 1;
 							trace_data <= (irq_active ? TRACE_IRQ : 0) | TRACE_ADDR | ((reg_op1 + decoded_imm) & 32'hffffffff);
@@ -1901,12 +2053,18 @@ module picorv32 #(
 						set_mem_do_rdata = 1;
 					end
 					if (!mem_do_prefetch && mem_done) begin
-						(* parallel_case, full_case *)
-						case (1'b1)
-							latched_is_lu: reg_out <= mem_rdata_word;
-							latched_is_lh: reg_out <= $signed(mem_rdata_word[15:0]);
-							latched_is_lb: reg_out <= $signed(mem_rdata_word[7:0]);
-						endcase
+						if (latched_is_flw) begin
+							reg_out <= mem_rdata_word;
+							fpuregs[latched_frd] <= mem_rdata_word;
+							latched_store <= 0;
+						end else begin
+							(* parallel_case, full_case *)
+							case (1'b1)
+								latched_is_lu: reg_out <= mem_rdata_word;
+								latched_is_lh: reg_out <= $signed(mem_rdata_word[15:0]);
+								latched_is_lb: reg_out <= $signed(mem_rdata_word[7:0]);
+							endcase
+						end
 						decoder_trigger <= 1;
 						decoder_pseudo_trigger <= 1;
 						cpu_state <= cpu_state_fetch;
@@ -2533,6 +2691,7 @@ module picorv32_axi #(
 	parameter [ 0:0] ENABLE_MUL = 0,
 	parameter [ 0:0] ENABLE_FAST_MUL = 0,
 	parameter [ 0:0] ENABLE_DIV = 0,
+	parameter [ 0:0] ENABLE_RV32F = 0,
 	parameter [ 0:0] ENABLE_IRQ = 0,
 	parameter [ 0:0] ENABLE_IRQ_QREGS = 1,
 	parameter [ 0:0] ENABLE_IRQ_TIMER = 1,
@@ -2664,6 +2823,7 @@ module picorv32_axi #(
 		.ENABLE_MUL          (ENABLE_MUL          ),
 		.ENABLE_FAST_MUL     (ENABLE_FAST_MUL     ),
 		.ENABLE_DIV          (ENABLE_DIV          ),
+		.ENABLE_RV32F        (ENABLE_RV32F        ),
 		.ENABLE_IRQ          (ENABLE_IRQ          ),
 		.ENABLE_IRQ_QREGS    (ENABLE_IRQ_QREGS    ),
 		.ENABLE_IRQ_TIMER    (ENABLE_IRQ_TIMER    ),
@@ -2831,6 +2991,7 @@ module picorv32_wb #(
 	parameter [ 0:0] ENABLE_MUL = 0,
 	parameter [ 0:0] ENABLE_FAST_MUL = 0,
 	parameter [ 0:0] ENABLE_DIV = 0,
+	parameter [ 0:0] ENABLE_RV32F = 0,
 	parameter [ 0:0] ENABLE_IRQ = 0,
 	parameter [ 0:0] ENABLE_IRQ_QREGS = 1,
 	parameter [ 0:0] ENABLE_IRQ_TIMER = 1,
@@ -2928,6 +3089,7 @@ module picorv32_wb #(
 		.ENABLE_MUL          (ENABLE_MUL          ),
 		.ENABLE_FAST_MUL     (ENABLE_FAST_MUL     ),
 		.ENABLE_DIV          (ENABLE_DIV          ),
+		.ENABLE_RV32F        (ENABLE_RV32F        ),
 		.ENABLE_IRQ          (ENABLE_IRQ          ),
 		.ENABLE_IRQ_QREGS    (ENABLE_IRQ_QREGS    ),
 		.ENABLE_IRQ_TIMER    (ENABLE_IRQ_TIMER    ),
