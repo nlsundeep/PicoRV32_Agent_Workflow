@@ -11,7 +11,8 @@ module testbench #(
 	parameter [ 0:0] RV32F_TEST = 0,
 	parameter [ 0:0] RV32F_MEM_TEST = 0,
 	parameter [ 0:0] RV32F_MOVE_TEST = 0,
-	parameter [ 0:0] RV32F_SGNJ_TEST = 0
+	parameter [ 0:0] RV32F_SGNJ_TEST = 0,
+	parameter [ 0:0] RV32F_MINMAX_TEST = 0
 );
 	reg clk = 1;
 	reg resetn = 0;
@@ -35,6 +36,8 @@ module testbench #(
 			$display("RV32F MOVE TEST TIMEOUT");
 		if (RV32F_SGNJ_TEST)
 			$display("RV32F SGNJ TEST TIMEOUT");
+		if (RV32F_MINMAX_TEST)
+			$display("RV32F MINMAX TEST TIMEOUT");
 		$finish;
 	end
 
@@ -58,7 +61,7 @@ module testbench #(
 	end
 
 	picorv32 #(
-		.ENABLE_RV32F(RV32F_TEST || RV32F_MEM_TEST || RV32F_MOVE_TEST || RV32F_SGNJ_TEST)
+		.ENABLE_RV32F(RV32F_TEST || RV32F_MEM_TEST || RV32F_MOVE_TEST || RV32F_SGNJ_TEST || RV32F_MINMAX_TEST)
 	) uut (
 		.clk         (clk        ),
 		.resetn      (resetn     ),
@@ -94,6 +97,20 @@ module testbench #(
 			memory[6] = 32'h 00100073; //       ebreak
 			memory[32] = 32'h 3f800000; // +1.0f
 			memory[33] = 32'h bf800000; // -1.0f
+		end else if (RV32F_MINMAX_TEST) begin
+			memory[0] = 32'h 08000093; //       addi    x1,x0,128
+			memory[1] = 32'h 0000a087; //       flw     f1,0(x1)
+			memory[2] = 32'h 0040a107; //       flw     f2,4(x1)
+			memory[3] = 32'h 282081d3; //       fmin.s  f3,f1,f2
+			memory[4] = 32'h 28209253; //       fmax.s  f4,f1,f2
+			memory[5] = 32'h 0080a287; //       flw     f5,8(x1)
+			memory[6] = 32'h 28508353; //       fmin.s  f6,f1,f5
+			memory[7] = 32'h 285283d3; //       fmin.s  f7,f5,f5
+			memory[8] = 32'h 00102173; //       csrrs   x2,fflags,x0
+			memory[9] = 32'h 00100073; //       ebreak
+			memory[32] = 32'h 3f800000; // +1.0f
+			memory[33] = 32'h c0000000; // -2.0f
+			memory[34] = 32'h 7fc00000; // quiet NaN
 		end else if (RV32F_MEM_TEST) begin
 			memory[0] = 32'h 08000093; //       addi    x1,x0,128
 			memory[1] = 32'h 0000a087; //       flw     f1,0(x1)
@@ -127,6 +144,25 @@ module testbench #(
 	end
 
 	always @(posedge clk) begin
+		if (RV32F_MINMAX_TEST && trap) begin
+			// fmin.s f3,f1,f2: min(+1.0,-2.0) => -2.0 = 0xc0000000
+			// fmax.s f4,f1,f2: max(+1.0,-2.0) => +1.0 = 0x3f800000
+			// fmin.s f6,f1,f5: one qNaN input => other operand (+1.0)
+			// fmin.s f7,f5,f5: both NaN => canonical qNaN 0x7fc00000
+			// x2 (fflags): qNaN inputs must not raise NV => 0
+			if (uut.fpuregs[3] !== 32'h c0000000 ||
+			    uut.fpuregs[4] !== 32'h 3f800000 ||
+			    uut.fpuregs[6] !== 32'h 3f800000 ||
+			    uut.fpuregs[7] !== 32'h 7fc00000 ||
+			    uut.cpuregs[2] !== 32'h 00000000) begin
+				$display("RV32F MINMAX TEST FAILED");
+				$display("f3=%08x (exp c0000000) f4=%08x (exp 3f800000) f6=%08x (exp 3f800000) f7=%08x (exp 7fc00000) x2=%08x (exp 0)",
+				         uut.fpuregs[3], uut.fpuregs[4], uut.fpuregs[6], uut.fpuregs[7], uut.cpuregs[2]);
+			end else begin
+				$display("RV32F MINMAX TEST PASSED");
+			end
+			$finish;
+		end
 		if (RV32F_SGNJ_TEST && trap) begin
 			// fsgnj.s  f3,f1,f2: sign from f2(-1.0), magnitude of f1(+1.0) => -1.0 = 0xbf800000
 			// fsgnjn.s f4,f1,f2: negated sign of f2(+1.0) applied to f1 => +1.0 = 0x3f800000

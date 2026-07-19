@@ -267,8 +267,11 @@ interface only becomes functional when ENABLE_PCPI is set as well.
 
 Set this to 1 to enable a partial RV32F implementation. This adds the 32x32
 floating-point register file and the `fflags`/`frm`/`fcsr` CSRs, and implements
-the `FLW`, `FSW`, `FMV.X.W`, `FMV.W.X`, `FSGNJ.S`, `FSGNJN.S`, and `FSGNJX.S`
-instructions, plus `CSRRW`/`CSRRS` access to the FP CSRs.
+the `FLW`, `FSW`, `FMV.X.W`, `FMV.W.X`, `FSGNJ.S`, `FSGNJN.S`, `FSGNJX.S`,
+`FMIN.S`, and `FMAX.S` instructions, plus `CSRRW`/`CSRRS` access to the FP
+CSRs. `FMIN.S`/`FMAX.S` follow the RISC-V NaN rules: one NaN operand returns
+the other operand, two NaN operands return the canonical NaN, and signaling
+NaN inputs raise the NV flag.
 
 All other RV32F instructions (arithmetic, compares, conversions, and fused
 multiply-add) are decoded but still trap as illegal instructions. They can be

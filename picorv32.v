@@ -667,6 +667,7 @@ module picorv32 #(
 	reg instr_flw, instr_fsw, instr_fop, instr_fmadd, instr_fmsub, instr_fnmsub, instr_fnmadd, instr_fcsr;
 	reg instr_fmv_x_w, instr_fmv_w_x;
 	reg instr_fsgnj, instr_fsgnjn, instr_fsgnjx;
+	reg instr_fmin, instr_fmax;
 	reg instr_fcsr_csrrw, instr_fcsr_csrrs;
 	reg instr_rdcycle, instr_rdcycleh, instr_rdinstr, instr_rdinstrh, instr_ecall_ebreak, instr_fence;
 	reg instr_getq, instr_setq, instr_retirq, instr_maskirq, instr_waitirq, instr_timer;
@@ -706,8 +707,18 @@ module picorv32 #(
 			instr_rdcycle, instr_rdcycleh, instr_rdinstr, instr_rdinstrh, instr_fence,
 			instr_fmv_x_w, instr_fmv_w_x,
 			instr_fsgnj, instr_fsgnjn, instr_fsgnjx,
+			instr_fmin, instr_fmax,
 			instr_getq, instr_setq, instr_retirq, instr_maskirq, instr_waitirq, instr_timer,
 			instr_fcsr_csrrw, instr_fcsr_csrrs};
+
+	wire [31:0] fpu_rs1_value = fpuregs[decoded_frs1];
+	wire [31:0] fpu_rs2_value = fpuregs[decoded_rs2];
+	wire fpu_rs1_nan = &fpu_rs1_value[30:23] && |fpu_rs1_value[22:0];
+	wire fpu_rs2_nan = &fpu_rs2_value[30:23] && |fpu_rs2_value[22:0];
+	wire fpu_rs1_snan = fpu_rs1_nan && !fpu_rs1_value[22];
+	wire fpu_rs2_snan = fpu_rs2_nan && !fpu_rs2_value[22];
+	wire fpu_rs1_lt_rs2 = fpu_rs1_value[31] != fpu_rs2_value[31] ? fpu_rs1_value[31] :
+			fpu_rs1_value[31] ? fpu_rs1_value[30:0] > fpu_rs2_value[30:0] : fpu_rs1_value[30:0] < fpu_rs2_value[30:0];
 
 	wire is_rdcycle_rdcycleh_rdinstr_rdinstrh;
 	assign is_rdcycle_rdcycleh_rdinstr_rdinstrh = |{instr_rdcycle, instr_rdcycleh, instr_rdinstr, instr_rdinstrh};
@@ -778,6 +789,8 @@ module picorv32 #(
 		if (instr_fcsr)     new_ascii_instr = "fcsr";
 		if (instr_fmv_x_w)  new_ascii_instr = "fmv.x.w";
 		if (instr_fmv_w_x)  new_ascii_instr = "fmv.w.x";
+		if (instr_fmin)     new_ascii_instr = "fmin.s";
+		if (instr_fmax)     new_ascii_instr = "fmax.s";
 
 		if (instr_rdcycle)  new_ascii_instr = "rdcycle";
 		if (instr_rdcycleh) new_ascii_instr = "rdcycleh";
@@ -1133,6 +1146,8 @@ module picorv32 #(
 			instr_fsgnj   <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1010011 && mem_rdata_q[31:25] == 7'b0010000 && mem_rdata_q[14:12] == 3'b000;
 			instr_fsgnjn  <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1010011 && mem_rdata_q[31:25] == 7'b0010000 && mem_rdata_q[14:12] == 3'b001;
 			instr_fsgnjx  <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1010011 && mem_rdata_q[31:25] == 7'b0010000 && mem_rdata_q[14:12] == 3'b010;
+			instr_fmin    <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1010011 && mem_rdata_q[31:25] == 7'b0010100 && mem_rdata_q[14:12] == 3'b000;
+			instr_fmax    <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1010011 && mem_rdata_q[31:25] == 7'b0010100 && mem_rdata_q[14:12] == 3'b001;
 			instr_fcsr_csrrw <= ENABLE_RV32F && mem_rdata_q[6:0] == 7'b1110011 && mem_rdata_q[14:12] == 3'b001 && |{
 				mem_rdata_q[31:20] == 12'h001,
 				mem_rdata_q[31:20] == 12'h002,
@@ -1245,6 +1260,8 @@ module picorv32 #(
 			instr_fsgnj   <= 0;
 			instr_fsgnjn  <= 0;
 			instr_fsgnjx  <= 0;
+			instr_fmin    <= 0;
+			instr_fmax    <= 0;
 			instr_fcsr_csrrw <= 0;
 			instr_fcsr_csrrs <= 0;
 
@@ -1774,6 +1791,20 @@ module picorv32 #(
 								instr_fsgnjn: fpuregs[decoded_frd] <= {~fpuregs[decoded_rs2][31],                             fpuregs[decoded_frs1][30:0]};
 								instr_fsgnjx: fpuregs[decoded_frd] <= {fpuregs[decoded_rs2][31] ^ fpuregs[decoded_frs1][31], fpuregs[decoded_frs1][30:0]};
 							endcase
+							latched_store <= 0;
+							cpu_state <= cpu_state_fetch;
+						end
+						|{instr_fmin, instr_fmax}: begin
+							if (fpu_rs1_nan && fpu_rs2_nan)
+								fpuregs[decoded_frd] <= 32'h 7fc00000;
+							else if (fpu_rs1_nan)
+								fpuregs[decoded_frd] <= fpu_rs2_value;
+							else if (fpu_rs2_nan)
+								fpuregs[decoded_frd] <= fpu_rs1_value;
+							else
+								fpuregs[decoded_frd] <= fpu_rs1_lt_rs2 == instr_fmin ? fpu_rs1_value : fpu_rs2_value;
+							if (fpu_rs1_snan || fpu_rs2_snan)
+								fcsr_fflags[4] <= 1;
 							latched_store <= 0;
 							cpu_state <= cpu_state_fetch;
 						end
