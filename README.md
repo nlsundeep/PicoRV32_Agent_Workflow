@@ -25,7 +25,7 @@ PicoRV32 is free and open hardware licensed under the [ISC license](http://en.wi
 - [Cycles per Instruction Performance](#cycles-per-instruction-performance)
 - [PicoRV32 Native Memory Interface](#picorv32-native-memory-interface)
 - [Pico Co-Processor Interface (PCPI)](#pico-co-processor-interface-pcpi)
-- [Custom Instructions for IRQ Handling](#custom-instructions-for-irq-handling)
+- [Machine-Mode Trap and CSR Architecture](#machine-mode-trap-and-csr-architecture)
 - [Building a pure RV32I Toolchain](#building-a-pure-rv32i-toolchain)
 - [Linking binaries with newlib for PicoRV32](#linking-binaries-with-newlib-for-picorv32)
 - [Evaluation: Timing and Utilization on Xilinx 7-Series FPGAs](#evaluation-timing-and-utilization-on-xilinx-7-series-fpgas)
@@ -37,7 +37,7 @@ Features and Typical Applications
 - Small (750-2000 LUTs in 7-Series Xilinx Architecture)
 - High f<sub>max</sub> (250-450 MHz on 7-Series Xilinx FPGAs)
 - Selectable native memory interface or AXI4-Lite master
-- Optional IRQ support (using a simple custom ISA)
+- Optional IRQ support (standard RISC-V machine-mode trap/CSR architecture)
 - Optional Co-Processor Interface
 
 This CPU is meant to be used as auxiliary processor in FPGA designs and ASICs. Due
@@ -232,9 +232,9 @@ accesses.
 Set this to 0 to disable the circuitry for catching illegal instructions.
 
 The core will still trap on `EBREAK` instructions with this option
-set to 0. With IRQs enabled, an `EBREAK` normally triggers an IRQ 1. With
-this option set to 0, an `EBREAK` will trap the processor without
-triggering an interrupt.
+set to 0. With IRQs enabled, an `EBREAK` normally raises a breakpoint
+exception (mcause 3) that vectors to `mtvec`. With this option set to 0,
+an `EBREAK` will halt the processor without raising an exception.
 
 #### ENABLE_PCPI (default = 0)
 
@@ -280,32 +280,15 @@ PCPI core.
 
 #### ENABLE_IRQ (default = 0)
 
-Set this to 1 to enable IRQs. (see "Custom Instructions for IRQ Handling" below
-for a discussion of IRQs)
+Set this to 1 to enable the machine-mode trap/CSR architecture: interrupts,
+exceptions, the M-mode CSRs, the Zicsr instructions, `mret` and `wfi` (see
+"Machine-Mode Trap and CSR Architecture" below).
 
-When IRQs are enabled the core also implements the standard RISC-V `wfi`
-instruction (see "wfi" under "Custom Instructions for IRQ Handling" below).
-While the core is waiting for an interrupt, the `sleep` output is high and
-no memory transaction is in flight or will be issued, so external logic may
-gate the clock. Note that interrupt sampling requires the clock: a gated
-clock must be re-enabled by external logic (e.g. on the interrupt edge)
+While the core is waiting for an interrupt in `wfi`, the `sleep` output is
+high and no memory transaction is in flight or will be issued, so external
+logic may gate the clock. Note that interrupt sampling requires the clock: a
+gated clock must be re-enabled by external logic (e.g. on the interrupt edge)
 for the core to wake up.
-
-#### ENABLE_IRQ_QREGS (default = 1)
-
-Set this to 0 to disable support for the `getq` and `setq` instructions. Without
-the q-registers, the irq return address will be stored in x3 (gp) and the IRQ
-bitmask in x4 (tp), the global pointer and thread pointer registers according
-to the RISC-V ABI.  Code generated from ordinary C code will not interact with
-those registers.
-
-Support for q-registers is always disabled when ENABLE_IRQ is set to 0.
-
-#### ENABLE_IRQ_TIMER (default = 1)
-
-Set this to 0 to disable support for the `timer` instruction.
-
-Support for the timer is always disabled when ENABLE_IRQ is set to 0.
 
 #### ENABLE_TRACE (default = 0)
 
@@ -319,27 +302,14 @@ it.
 Set this to 1 to initialize all registers to zero (using a Verilog `initial` block).
 This can be useful for simulation or formal verification.
 
-#### MASKED_IRQ (default = 32'h 0000_0000)
-
-A 1 bit in this bitmask corresponds to a permanently disabled IRQ.
-
-#### LATCHED_IRQ (default = 32'h ffff_ffff)
-
-A 1 bit in this bitmask indicates that the corresponding IRQ is "latched", i.e.
-when the IRQ line is high for only one cycle, the interrupt will be marked as
-pending and stay pending until the interrupt handler is called (aka "pulse
-interrupts" or "edge-triggered interrupts").
-
-Set a bit in this bitmask to 0 to convert an interrupt line to operate
-as "level sensitive" interrupt.
-
 #### PROGADDR_RESET (default = 32'h 0000_0000)
 
 The start address of the program.
 
 #### PROGADDR_IRQ (default = 32'h 0000_0010)
 
-The start address of the interrupt handler.
+The reset value of the `mtvec` CSR, i.e. the trap handler address used
+until software writes `mtvec`.
 
 #### STACKADDR (default = 32'h ffff_ffff)
 
@@ -500,148 +470,100 @@ it asserts `pcpi_ready`. This will prevent the PicoRV32 core from raising
 an illegal instruction exception.
 
 
-Custom Instructions for IRQ Handling
-------------------------------------
+Machine-Mode Trap and CSR Architecture
+--------------------------------------
 
-*Note: The IRQ handling features in PicoRV32 do not follow the RISC-V
-Privileged ISA specification. Instead a small set of very simple custom
-instructions is used to implement IRQ handling with minimal hardware
-overhead.*
+When IRQs are enabled via the `ENABLE_IRQ` parameter, PicoRV32 implements
+the standard RISC-V machine-mode trap/CSR architecture (Zicsr plus a
+minimal M-mode CSR set), replacing the custom IRQ instruction scheme of
+earlier versions. All previous custom instructions (`getq`, `setq`,
+`retirq`, `maskirq`, `waitirq`, `timer`, encoded under the `custom0`
+opcode) have been removed and now trap as illegal instructions. The
+q-registers, the built-in timer, the `eoi` output port, and the
+`ENABLE_IRQ_QREGS`, `ENABLE_IRQ_TIMER`, `MASKED_IRQ` and `LATCHED_IRQ`
+parameters are gone.
 
-The following custom instructions are only supported when IRQs are enabled
-via the `ENABLE_IRQ` parameter (see above).
+*Software note: the example firmware in `firmware/` (`start.S`, `irq.c`,
+`custom_ops.S`) still targets the removed custom scheme and must be
+rewritten for the standard trap/CSR architecture before the firmware-based
+regression (`make test`) can be used again.*
 
-The PicoRV32 core has a built-in interrupt controller with 32 interrupt inputs. An
-interrupt can be triggered by asserting the corresponding bit in the `irq`
-input of the core.
+### Implemented CSRs
 
-When the interrupt handler is started, the `eoi` End Of Interrupt (EOI) signals
-for the handled interrupts go high. The `eoi` signals go low again when the
-interrupt handler returns.
+| CSR | Address | Access | Reset | Notes |
+|:---------- |:------ |:------ |:----- |:----- |
+| `mstatus` | 0x300 | RW | 0 | Bits MIE(3), MPIE(7); MPP(12:11) reads 2'b11; all other bits read 0, writes ignored |
+| `misa` | 0x301 | RO | computed | RV32 + I, plus M/C/F bits reflecting ENABLE_MUL+ENABLE_DIV / COMPRESSED_ISA / ENABLE_RV32F; writes ignored |
+| `mie` | 0x304 | RW | 0 | Bit i enables interrupt line `irq[i]` (see layout note below) |
+| `mtvec` | 0x305 | RW | PROGADDR_IRQ | Direct mode only, bits [1:0] hardwired to 0 |
+| `mscratch` | 0x340 | RW | 0 | Scratch register |
+| `mepc` | 0x341 | RW | 0 | Bit 0 hardwired to 0; bit 1 writable only with COMPRESSED_ISA |
+| `mcause` | 0x342 | RW | 0 | Interrupt flag (bit 31) plus 5-bit cause code |
+| `mtval` | 0x343 | RO | 0 | Hardwired to zero; writes ignored |
+| `mip` | 0x344 | RO | — | Live mirror of the `irq[31:0]` input; writes ignored |
+| `mvendorid`, `marchid`, `mimpid`, `mhartid` | 0xF11-0xF14 | RO | 0 | Read as zero; only read-only access forms (`csrrs`/`csrrc` with rs1=x0) are accepted |
 
-The IRQs 0-2 can be triggered internally by the following built-in interrupt sources:
+All six Zicsr instruction forms (`csrrw`, `csrrs`, `csrrc`, `csrrwi`,
+`csrrsi`, `csrrci`) are supported on these CSRs. Access to any other CSR
+address traps as an illegal instruction. (Exception: with `ENABLE_RV32F`
+the FP CSRs `fflags`/`frm`/`fcsr` remain accessible via `csrrw`/`csrrs`
+as before, and the `rdcycle`/`rdinstret` counter CSRs remain available
+via their existing read-only encodings when `ENABLE_COUNTERS` is set.)
 
-| IRQ | Interrupt Source                    |
-| ---:| ------------------------------------|
-|   0 | Timer Interrupt                     |
-|   1 | EBREAK/ECALL or Illegal Instruction |
-|   2 | BUS Error (Unalign Memory Access)   |
+### Interrupt layout (platform-specific deviation)
 
-This interrupts can also be triggered by external sources, such as co-processors
-connected via PCPI.
+`mip` and `mie` use a flat bit-per-line layout: `irq[i]` maps to bit i of
+both registers, and the interrupt cause code in `mcause` equals the line
+number (so `mcause` = 0x8000000i for `irq[i]`). This includes bits 0-15,
+which the RISC-V privileged specification reserves for the standard
+software/timer/external interrupts (MSIP at 3, MTIP at 7, MEIP at 11).
+This deviation preserves wiring compatibility with existing PicoRV32
+integrations (e.g. PicoSoC uses irq lines 3..7). Software written for the
+standard CLINT layout must be adapted to this platform layout.
 
-The core has 4 additional 32-bit registers `q0 .. q3` that are used for IRQ
-handling. When the IRQ handler is called, the register `q0` contains the return
-address and `q1` contains a bitmask of all IRQs to be handled. This means one
-call to the interrupt handler needs to service more than one IRQ when more than
-one bit is set in `q1`.
+Interrupts are **level-sensitive**: `mip` mirrors the `irq` inputs
+combinationally, and a requester must hold its line high until the
+handler acknowledges it at the source. Single-cycle interrupt pulses are
+no longer latched (the former `LATCHED_IRQ` behavior is gone).
 
-When support for compressed instructions is enabled, then the LSB of q0 is set
-when the interrupted instruction is a compressed instruction. This can be used if
-the IRQ handler wants to decode the interrupted instruction.
+### Traps
 
-Registers `q2` and `q3` are uninitialized and can be used as temporary storage
-when saving/restoring register values in the IRQ handler.
+On an interrupt (taken at an instruction boundary when `mstatus.MIE` is
+set and `mip & mie` is non-zero) or a synchronous exception, the core
+writes `mepc` and `mcause`, saves `mstatus.MIE` to `mstatus.MPIE`, clears
+`mstatus.MIE`, and jumps to `mtvec`. The `mret` instruction returns to
+`mepc` and restores `mstatus.MIE` from `mstatus.MPIE`.
 
-All of the following instructions are encoded under the `custom0` opcode. The f3
-and rs2 fields are ignored in all this instructions.
+Exception causes:
 
-See [firmware/custom_ops.S](firmware/custom_ops.S) for GNU assembler macros that
-implement mnemonics for this instructions.
+| Cause | mcause |
+|:----- |:------ |
+| Instruction address misaligned | 0 |
+| Illegal instruction (including PCPI timeout) | 2 |
+| Breakpoint (`ebreak`) | 3 |
+| Load address misaligned | 4 |
+| Store address misaligned | 6 |
+| Environment call (`ecall`) | 11 |
 
-See [firmware/start.S](firmware/start.S) for an example implementation of an
-interrupt handler assembler wrapper, and [firmware/irq.c](firmware/irq.c) for
-the actual interrupt handler.
+With `ENABLE_IRQ` = 0, exceptions halt the processor with the `trap`
+output high, exactly as in earlier versions. With `ENABLE_IRQ` = 1 all
+exceptions vector to `mtvec`; the `trap` output no longer fires (there is
+no halt path), so testbenches must detect end-of-test by other means
+(the bundled `testbench_ez.v` uses a store to a magic address).
 
-#### getq rd, qs
+### wfi
 
-This instruction copies the value from a q-register to a general-purpose
-register.
-
-    0000000 ----- 000XX --- XXXXX 0001011
-    f7      rs2   qs    f3  rd    opcode
-
-Example:
-
-    getq x5, q2
-
-#### setq qd, rs
-
-This instruction copies the value from a general-purpose register to a
-q-register.
-
-    0000001 ----- XXXXX --- 000XX 0001011
-    f7      rs2   rs    f3  qd    opcode
-
-Example:
-
-    setq q2, x5
-
-#### retirq
-
-Return from interrupt. This instruction copies the value from `q0`
-to the program counter and re-enables interrupts.
-
-    0000010 ----- 00000 --- 00000 0001011
-    f7      rs2   rs    f3  rd    opcode
-
-Example:
-
-    retirq
-
-#### maskirq
-
-The "IRQ Mask" register contains a bitmask of masked (disabled) interrupts.
-This instruction writes a new value to the irq mask register and reads the old
-value.
-
-    0000011 ----- XXXXX --- XXXXX 0001011
-    f7      rs2   rs    f3  rd    opcode
-
-Example:
-
-    maskirq x1, x2
-
-The processor starts with all interrupts disabled.
-
-An illegal instruction or bus error while the illegal instruction or bus error
-interrupt is disabled will cause the processor to halt.
-
-#### waitirq
-
-Pause execution until an interrupt becomes pending. The bitmask of pending IRQs
-is written to `rd`.
-
-    0000100 ----- 00000 --- XXXXX 0001011
-    f7      rs2   rs    f3  rd    opcode
-
-Example:
-
-    waitirq x1
-
-#### wfi
-
-The standard RISC-V `wfi` instruction (encoding `0x10500073`) is supported
-when ENABLE_IRQ is set. Like `waitirq` it pauses execution until an
-interrupt becomes pending, but it writes no destination register (rd is the
-hardwired x0). While the processor is waiting, the `sleep` output is
-asserted (see ENABLE_IRQ above). With ENABLE_IRQ = 0 the `wfi` instruction
-traps as an illegal instruction, as before.
-
-#### timer
-
-Reset the timer counter to a new value. The counter counts down clock cycles and
-triggers the timer interrupt when transitioning from 1 to 0. Setting the
-counter to zero disables the timer. The old value of the counter is written to
-`rd`.
-
-    0000101 ----- XXXXX --- XXXXX 0001011
-    f7      rs2   rs    f3  rd    opcode
-
-Example:
-
-    timer x1, x2
-
+The standard `wfi` instruction (encoding `0x10500073`) pauses execution
+until `mip & mie` is non-zero. The wake-up does not depend on
+`mstatus.MIE`: with global interrupts disabled, `wfi` acts as a resume
+point without trapping (useful for polling-style sleep); with them
+enabled, the pending interrupt is taken after `wfi` completes. While the
+processor is waiting, the `sleep` output is asserted and no memory
+transaction is in flight or will be issued, so external logic may gate
+the clock. Note that interrupt sampling requires the clock: a gated clock
+must be re-enabled by external logic (e.g. on the interrupt edge) for the
+core to wake up. With `ENABLE_IRQ` = 0 the `wfi` instruction traps as an
+illegal instruction (there is no wake source).
 
 Building a pure RV32I Toolchain
 -------------------------------

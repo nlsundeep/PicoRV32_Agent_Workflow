@@ -13,7 +13,11 @@ module testbench #(
 	parameter [ 0:0] RV32F_MOVE_TEST = 0,
 	parameter [ 0:0] RV32F_SGNJ_TEST = 0,
 	parameter [ 0:0] RV32F_MINMAX_TEST = 0,
-	parameter [ 0:0] WFI_TEST = 0
+	parameter [ 0:0] WFI_TEST = 0,
+	parameter [ 0:0] CSR_TEST = 0,
+	parameter [ 0:0] ECALL_TEST = 0,
+	parameter [ 0:0] IRQ_TEST = 0,
+	parameter [ 0:0] ILLEGAL_TEST = 0
 );
 	reg clk = 1;
 	reg resetn = 0;
@@ -22,6 +26,7 @@ module testbench #(
 	wire sleep;
 	integer wfi_sleep_cycles = 0;
 	reg wfi_woken = 0;
+	reg irq_acked = 0;
 
 	always #5 clk = ~clk;
 
@@ -45,6 +50,14 @@ module testbench #(
 			$display("RV32F MINMAX TEST TIMEOUT");
 		if (WFI_TEST)
 			$display("WFI TEST TIMEOUT");
+		if (CSR_TEST)
+			$display("CSR TEST TIMEOUT");
+		if (ECALL_TEST)
+			$display("ECALL TEST TIMEOUT");
+		if (IRQ_TEST)
+			$display("IRQ TEST TIMEOUT");
+		if (ILLEGAL_TEST)
+			$display("ILLEGAL TEST TIMEOUT");
 		$finish;
 	end
 
@@ -69,7 +82,7 @@ module testbench #(
 
 	picorv32 #(
 		.ENABLE_RV32F(RV32F_TEST || RV32F_MEM_TEST || RV32F_MOVE_TEST || RV32F_SGNJ_TEST || RV32F_MINMAX_TEST),
-		.ENABLE_IRQ(WFI_TEST)
+		.ENABLE_IRQ(WFI_TEST || CSR_TEST || ECALL_TEST || IRQ_TEST || ILLEGAL_TEST)
 	) uut (
 		.clk         (clk        ),
 		.resetn      (resetn     ),
@@ -92,9 +105,59 @@ module testbench #(
 		for (i = 0; i < 256; i = i+1)
 			memory[i] = 0;
 		if (WFI_TEST) begin
-			memory[0] = 32'h 10500073; //       wfi
-			memory[1] = 32'h 02a00113; //       addi    x2,x0,42
-			memory[2] = 32'h 00100073; //       ebreak
+			memory[0] = 32'h 00800293; //       addi    x5,x0,8
+			memory[1] = 32'h 30429073; //       csrrw   x0,mie,x5
+			memory[2] = 32'h 10500073; //       wfi
+			memory[3] = 32'h 02a00113; //       addi    x2,x0,42
+			memory[4] = 32'h 3e002c23; //       sw      x0,1016(x0)   (done)
+		end else if (CSR_TEST) begin
+			memory[0] = 32'h 05500093; //       addi    x1,x0,0x55
+			memory[1] = 32'h 34009173; //       csrrw   x2,mscratch,x1
+			memory[2] = 32'h 340021f3; //       csrrs   x3,mscratch,x0
+			memory[3] = 32'h 34056273; //       csrrsi  x4,mscratch,10
+			memory[4] = 32'h 3407f2f3; //       csrrci  x5,mscratch,15
+			memory[5] = 32'h 3400b373; //       csrrc   x6,mscratch,x1
+			memory[6] = 32'h 340fd3f3; //       csrrwi  x7,mscratch,31
+			memory[7] = 32'h 30102473; //       csrrs   x8,misa,x0
+			memory[8] = 32'h f11024f3; //       csrrs   x9,mvendorid,x0
+			memory[9] = 32'h 34409573; //       csrrw   x10,mip,x1    (write ignored)
+			memory[10] = 32'h 344025f3; //      csrrs   x11,mip,x0
+			memory[11] = 32'h 34002673; //      csrrs   x12,mscratch,x0
+			memory[12] = 32'h 3e002c23; //      sw      x0,1016(x0)   (done)
+		end else if (ECALL_TEST) begin
+			memory[0] = 32'h 00100093; //       addi    x1,x0,1
+			memory[1] = 32'h 30046073; //       csrrsi  x0,mstatus,8  (MIE=1)
+			memory[2] = 32'h 00000073; //       ecall
+			memory[3] = 32'h 0240006f; //       jal     x0,+36        (to 0x30, after mret)
+			memory[4] = 32'h 342021f3; // 0x10: csrrs   x3,mcause,x0  (handler @ mtvec)
+			memory[5] = 32'h 34102273; //       csrrs   x4,mepc,x0
+			memory[6] = 32'h 300022f3; //       csrrs   x5,mstatus,x0
+			memory[7] = 32'h 00420313; //       addi    x6,x4,4
+			memory[8] = 32'h 34131073; //       csrrw   x0,mepc,x6
+			memory[9] = 32'h 30200073; //       mret
+			memory[12] = 32'h 02a00113; // 0x30: addi   x2,x0,42
+			memory[13] = 32'h 300023f3; //      csrrs   x7,mstatus,x0
+			memory[14] = 32'h 3e002c23; //      sw      x0,1016(x0)   (done)
+		end else if (IRQ_TEST) begin
+			memory[0] = 32'h 00800293; //       addi    x5,x0,8
+			memory[1] = 32'h 30429073; //       csrrw   x0,mie,x5
+			memory[2] = 32'h 30046073; //       csrrsi  x0,mstatus,8  (MIE=1; irq[3] held high by TB)
+			memory[3] = 32'h 0140006f; //       jal     x0,+20        (to 0x20, after mret)
+			memory[4] = 32'h 342021f3; // 0x10: csrrs   x3,mcause,x0  (handler @ mtvec)
+			memory[5] = 32'h 34402473; //       csrrs   x8,mip,x0
+			memory[6] = 32'h 3e002823; //       sw      x0,1008(x0)   (ack: TB drops irq[3])
+			memory[7] = 32'h 30200073; //       mret
+			memory[8] = 32'h 02a00113; // 0x20: addi    x2,x0,42
+			memory[9] = 32'h 3e002c23; //       sw      x0,1016(x0)   (done)
+		end else if (ILLEGAL_TEST) begin
+			memory[0] = 32'h 0600000b; //       old custom0 maskirq encoding (now illegal)
+			memory[1] = 32'h 02a00113; //       addi    x2,x0,42      (resume target)
+			memory[2] = 32'h 3e002c23; //       sw      x0,1016(x0)   (done)
+			memory[4] = 32'h 342021f3; // 0x10: csrrs   x3,mcause,x0  (handler @ mtvec)
+			memory[5] = 32'h 34102273; //       csrrs   x4,mepc,x0
+			memory[6] = 32'h 00420313; //       addi    x6,x4,4
+			memory[7] = 32'h 34131073; //       csrrw   x0,mepc,x6
+			memory[8] = 32'h 30200073; //       mret
 		end else if (RV32F_MOVE_TEST) begin
 			memory[0] = 32'h 123450b7; //       lui     x1,0x12345
 			memory[1] = 32'h 67808093; //       addi    x1,x1,0x678
@@ -157,30 +220,108 @@ module testbench #(
 		end
 	end
 
+	wire tb_store = mem_valid && mem_ready && |mem_wstrb;
+	wire tb_done = tb_store && mem_addr == 32'h 0000_03f8;
+	wire tb_ack  = tb_store && mem_addr == 32'h 0000_03f0;
+
 	always @(posedge clk) begin
-		irq <= 0;
+		// interrupts are level-sensitive: hold the line until serviced
 		if (WFI_TEST && resetn) begin
 			if (sleep)
 				wfi_sleep_cycles <= wfi_sleep_cycles + 1;
 			else if (!wfi_woken)
 				wfi_sleep_cycles <= 0;
-			if (sleep && wfi_sleep_cycles == 20) begin
-				irq <= 32'h 00000008;
+			if (sleep && wfi_sleep_cycles >= 20) begin
+				irq[3] <= 1;
 				wfi_woken <= 1;
 			end
+			if (!sleep && wfi_woken)
+				irq[3] <= 0;
+		end
+		if (IRQ_TEST && resetn) begin
+			irq[3] <= !irq_acked;
+			if (tb_ack)
+				irq_acked <= 1;
 		end
 	end
 
 	always @(posedge clk) begin
-		if (WFI_TEST && trap) begin
+		if (WFI_TEST && tb_done) begin
 			// wfi must sleep >=20 consecutive quiesced cycles (sleep implies
-			// !mem_valid by construction), wake on irq[3], resume: x2=42, ebreak
+			// !mem_valid by construction), wake on held irq[3] with mie[3] set
+			// while mstatus.MIE=0 (no trap taken), resume: x2=42, done-store
 			if (!wfi_woken || uut.cpuregs[2] !== 32'h 0000002a) begin
 				$display("WFI TEST FAILED");
 				$display("woken=%b sleep_cycles=%0d x2=%08x (exp 0000002a)",
 				         wfi_woken, wfi_sleep_cycles, uut.cpuregs[2]);
 			end else begin
 				$display("WFI TEST PASSED");
+			end
+			$finish;
+		end
+		if (CSR_TEST && tb_done) begin
+			// mscratch round-trip through all six Zicsr forms, misa/mvendorid
+			// reads, mip write-ignore (mip mirrors irq lines, TB drives 0)
+			if (uut.cpuregs[2] !== 32'h 00000000 ||
+			    uut.cpuregs[3] !== 32'h 00000055 ||
+			    uut.cpuregs[4] !== 32'h 00000055 ||
+			    uut.cpuregs[5] !== 32'h 0000005f ||
+			    uut.cpuregs[6] !== 32'h 00000050 ||
+			    uut.cpuregs[7] !== 32'h 00000000 ||
+			    uut.cpuregs[8] !== 32'h 40000100 ||
+			    uut.cpuregs[9] !== 32'h 00000000 ||
+			    uut.cpuregs[11] !== 32'h 00000000 ||
+			    uut.cpuregs[12] !== 32'h 0000001f) begin
+				$display("CSR TEST FAILED");
+				$display("x2=%08x x3=%08x x4=%08x x5=%08x x6=%08x",
+				         uut.cpuregs[2], uut.cpuregs[3], uut.cpuregs[4], uut.cpuregs[5], uut.cpuregs[6]);
+				$display("x7=%08x x8=%08x x9=%08x x11=%08x x12=%08x",
+				         uut.cpuregs[7], uut.cpuregs[8], uut.cpuregs[9], uut.cpuregs[11], uut.cpuregs[12]);
+			end else begin
+				$display("CSR TEST PASSED");
+			end
+			$finish;
+		end
+		if (ECALL_TEST && tb_done) begin
+			// ecall from MIE=1: handler sees mcause=11, mepc=ecall pc (0x8),
+			// mstatus {MPP=11,MPIE=1,MIE=0}=0x1880; mret restores MIE -> 0x1888
+			if (uut.cpuregs[3] !== 32'h 0000000b ||
+			    uut.cpuregs[4] !== 32'h 00000008 ||
+			    uut.cpuregs[5] !== 32'h 00001880 ||
+			    uut.cpuregs[2] !== 32'h 0000002a ||
+			    uut.cpuregs[7] !== 32'h 00001888) begin
+				$display("ECALL TEST FAILED");
+				$display("mcause=%08x (exp b) mepc=%08x (exp 8) mstatus_h=%08x (exp 1880) x2=%08x (exp 2a) mstatus_r=%08x (exp 1888)",
+				         uut.cpuregs[3], uut.cpuregs[4], uut.cpuregs[5], uut.cpuregs[2], uut.cpuregs[7]);
+			end else begin
+				$display("ECALL TEST PASSED");
+			end
+			$finish;
+		end
+		if (IRQ_TEST && tb_done) begin
+			// held irq[3] with mie[3]+MIE set: mcause=0x80000003, mip[3] seen
+			// in handler, ack drops the line, mret resumes: x2=42
+			if (uut.cpuregs[3] !== 32'h 80000003 ||
+			    uut.cpuregs[8][3] !== 1'b1 ||
+			    uut.cpuregs[2] !== 32'h 0000002a) begin
+				$display("IRQ TEST FAILED");
+				$display("mcause=%08x (exp 80000003) mip=%08x (exp bit3) x2=%08x (exp 2a)",
+				         uut.cpuregs[3], uut.cpuregs[8], uut.cpuregs[2]);
+			end else begin
+				$display("IRQ TEST PASSED");
+			end
+			$finish;
+		end
+		if (ILLEGAL_TEST && tb_done) begin
+			// removed custom0 op at pc=0 traps: mcause=2, mepc=0, resume x2=42
+			if (uut.cpuregs[3] !== 32'h 00000002 ||
+			    uut.cpuregs[4] !== 32'h 00000000 ||
+			    uut.cpuregs[2] !== 32'h 0000002a) begin
+				$display("ILLEGAL TEST FAILED");
+				$display("mcause=%08x (exp 2) mepc=%08x (exp 0) x2=%08x (exp 2a)",
+				         uut.cpuregs[3], uut.cpuregs[4], uut.cpuregs[2]);
+			end else begin
+				$display("ILLEGAL TEST PASSED");
 			end
 			$finish;
 		end

@@ -78,12 +78,8 @@ module picorv32 #(
 	parameter [ 0:0] ENABLE_DIV = 0,
 	parameter [ 0:0] ENABLE_RV32F = 0,
 	parameter [ 0:0] ENABLE_IRQ = 0,
-	parameter [ 0:0] ENABLE_IRQ_QREGS = 1,
-	parameter [ 0:0] ENABLE_IRQ_TIMER = 1,
 	parameter [ 0:0] ENABLE_TRACE = 0,
 	parameter [ 0:0] REGS_INIT_ZERO = 0,
-	parameter [31:0] MASKED_IRQ = 32'h 0000_0000,
-	parameter [31:0] LATCHED_IRQ = 32'h ffff_ffff,
 	parameter [31:0] PROGADDR_RESET = 32'h 0000_0000,
 	parameter [31:0] PROGADDR_IRQ = 32'h 0000_0010,
 	parameter [31:0] STACKADDR = 32'h ffff_ffff
@@ -120,7 +116,6 @@ module picorv32 #(
 
 	// IRQ Interface
 	input      [31:0] irq,
-	output reg [31:0] eoi,
 
 `ifdef RISCV_FORMAL
 	output reg        rvfi_valid,
@@ -163,13 +158,8 @@ module picorv32 #(
 	// Retired Instruction Counter
 	output reg [63:0] count_instr
 );
-	localparam integer irq_timer = 0;
-	localparam integer irq_ebreak = 1;
-	localparam integer irq_buserror = 2;
-
-	localparam integer irqregs_offset = ENABLE_REGS_16_31 ? 32 : 16;
-	localparam integer regfile_size = (ENABLE_REGS_16_31 ? 32 : 16) + 4*ENABLE_IRQ*ENABLE_IRQ_QREGS;
-	localparam integer regindex_bits = (ENABLE_REGS_16_31 ? 5 : 4) + ENABLE_IRQ*ENABLE_IRQ_QREGS;
+	localparam integer regfile_size = ENABLE_REGS_16_31 ? 32 : 16;
+	localparam integer regindex_bits = ENABLE_REGS_16_31 ? 5 : 4;
 
 	localparam WITH_PCPI = ENABLE_PCPI || ENABLE_MUL || ENABLE_FAST_MUL || ENABLE_DIV;
 
@@ -198,11 +188,23 @@ module picorv32 #(
 
 	wire [31:0] next_pc;
 
-	reg irq_delay;
 	reg irq_active;
-	reg [31:0] irq_mask;
-	reg [31:0] irq_pending;
-	reg [31:0] timer;
+	reg trap_pending;
+	reg trap_entry;
+	reg mstatus_mie;
+	reg mstatus_mpie;
+	reg [31:0] mie;
+	reg [31:0] mtvec;
+	reg [31:0] mscratch;
+	reg [31:0] mepc;
+	reg mcause_irq;
+	reg [4:0] mcause_code;
+
+	wire [31:0] mip = irq;
+	wire [31:0] misa_value = 32'h 4000_0100 |
+			(ENABLE_MUL && ENABLE_DIV ? 32'h 0000_1000 : 32'h 0) |
+			(COMPRESSED_ISA ? 32'h 0000_0004 : 32'h 0) |
+			(ENABLE_RV32F ? 32'h 0000_0020 : 32'h 0);
 	reg [31:0] fpuregs [0:31];
 	reg [ 2:0] fcsr_frm;
 	reg [ 4:0] fcsr_fflags;
@@ -670,8 +672,8 @@ module picorv32 #(
 	reg instr_fsgnj, instr_fsgnjn, instr_fsgnjx;
 	reg instr_fmin, instr_fmax;
 	reg instr_fcsr_csrrw, instr_fcsr_csrrs;
-	reg instr_rdcycle, instr_rdcycleh, instr_rdinstr, instr_rdinstrh, instr_ecall_ebreak, instr_fence;
-	reg instr_getq, instr_setq, instr_retirq, instr_maskirq, instr_waitirq, instr_timer;
+	reg instr_rdcycle, instr_rdcycleh, instr_rdinstr, instr_rdinstrh, instr_ecall, instr_ebreak, instr_fence;
+	reg instr_csr, instr_mret, instr_wfi;
 	wire instr_trap;
 
 	reg [regindex_bits-1:0] decoded_rd, decoded_rs1;
@@ -709,7 +711,7 @@ module picorv32 #(
 			instr_fmv_x_w, instr_fmv_w_x,
 			instr_fsgnj, instr_fsgnjn, instr_fsgnjx,
 			instr_fmin, instr_fmax,
-			instr_getq, instr_setq, instr_retirq, instr_maskirq, instr_waitirq, instr_timer,
+			instr_csr, instr_mret, instr_wfi,
 			instr_fcsr_csrrw, instr_fcsr_csrrs};
 
 	wire [31:0] fpu_rs1_value = fpuregs[decoded_frs1];
@@ -799,12 +801,11 @@ module picorv32 #(
 		if (instr_rdinstrh) new_ascii_instr = "rdinstrh";
 		if (instr_fence)    new_ascii_instr = "fence";
 
-		if (instr_getq)     new_ascii_instr = "getq";
-		if (instr_setq)     new_ascii_instr = "setq";
-		if (instr_retirq)   new_ascii_instr = "retirq";
-		if (instr_maskirq)  new_ascii_instr = "maskirq";
-		if (instr_waitirq)  new_ascii_instr = "waitirq";
-		if (instr_timer)    new_ascii_instr = "timer";
+		if (instr_csr)      new_ascii_instr = "csr";
+		if (instr_mret)     new_ascii_instr = "mret";
+		if (instr_wfi)      new_ascii_instr = "wfi";
+		if (instr_ecall)    new_ascii_instr = "ecall";
+		if (instr_ebreak)   new_ascii_instr = "ebreak";
 	end
 
 	reg [63:0] q_ascii_instr;
@@ -918,9 +919,8 @@ module picorv32 #(
 			instr_auipc   <= mem_rdata_latched[6:0] == 7'b0010111;
 			instr_jal     <= mem_rdata_latched[6:0] == 7'b1101111;
 			instr_jalr    <= mem_rdata_latched[6:0] == 7'b1100111 && mem_rdata_latched[14:12] == 3'b000;
-			instr_retirq  <= mem_rdata_latched[6:0] == 7'b0001011 && mem_rdata_latched[31:25] == 7'b0000010 && ENABLE_IRQ;
-			instr_waitirq <= (mem_rdata_latched[6:0] == 7'b0001011 && mem_rdata_latched[31:25] == 7'b0000100 ||
-			                  mem_rdata_latched == 32'h 1050_0073) && ENABLE_IRQ;
+			instr_mret    <= mem_rdata_latched == 32'h 3020_0073 && ENABLE_IRQ;
+			instr_wfi     <= mem_rdata_latched == 32'h 1050_0073 && ENABLE_IRQ;
 
 			is_beq_bne_blt_bge_bltu_bgeu <= mem_rdata_latched[6:0] == 7'b1100011;
 			is_lb_lh_lw_lbu_lhu          <= mem_rdata_latched[6:0] == 7'b0000011;
@@ -935,12 +935,6 @@ module picorv32 #(
 			decoded_rs2 <= mem_rdata_latched[24:20];
 			decoded_frd <= mem_rdata_latched[11:7];
 			decoded_frs1 <= mem_rdata_latched[19:15];
-
-			if (mem_rdata_latched[6:0] == 7'b0001011 && mem_rdata_latched[31:25] == 7'b0000000 && ENABLE_IRQ && ENABLE_IRQ_QREGS)
-				decoded_rs1[regindex_bits-1] <= 1; // instr_getq
-
-			if (mem_rdata_latched[6:0] == 7'b0001011 && mem_rdata_latched[31:25] == 7'b0000010 && ENABLE_IRQ)
-				decoded_rs1 <= ENABLE_IRQ_QREGS ? irqregs_offset : 3; // instr_retirq
 
 			compressed_instr <= 0;
 			if (COMPRESSED_ISA && mem_rdata_latched[1:0] != 2'b11) begin
@@ -1168,14 +1162,24 @@ module picorv32 #(
 			instr_rdinstr  <=  (mem_rdata_q[6:0] == 7'b1110011 && mem_rdata_q[31:12] == 'b11000000001000000010) && ENABLE_COUNTERS;
 			instr_rdinstrh <=  (mem_rdata_q[6:0] == 7'b1110011 && mem_rdata_q[31:12] == 'b11001000001000000010) && ENABLE_COUNTERS && ENABLE_COUNTERS64;
 
-			instr_ecall_ebreak <= ((mem_rdata_q[6:0] == 7'b1110011 && !mem_rdata_q[31:21] && !mem_rdata_q[19:7]) ||
-					(COMPRESSED_ISA && mem_rdata_q[15:0] == 16'h9002));
+			instr_ecall  <= mem_rdata_q[6:0] == 7'b1110011 && !mem_rdata_q[31:21] && !mem_rdata_q[20] && !mem_rdata_q[19:7];
+			instr_ebreak <= (mem_rdata_q[6:0] == 7'b1110011 && !mem_rdata_q[31:21] && mem_rdata_q[20] && !mem_rdata_q[19:7]) ||
+					(COMPRESSED_ISA && mem_rdata_q[15:0] == 16'h9002);
 			instr_fence <= (mem_rdata_q[6:0] == 7'b0001111 && !mem_rdata_q[14:12]);
 
-			instr_getq    <= mem_rdata_q[6:0] == 7'b0001011 && mem_rdata_q[31:25] == 7'b0000000 && ENABLE_IRQ && ENABLE_IRQ_QREGS;
-			instr_setq    <= mem_rdata_q[6:0] == 7'b0001011 && mem_rdata_q[31:25] == 7'b0000001 && ENABLE_IRQ && ENABLE_IRQ_QREGS;
-			instr_maskirq <= mem_rdata_q[6:0] == 7'b0001011 && mem_rdata_q[31:25] == 7'b0000011 && ENABLE_IRQ;
-			instr_timer   <= mem_rdata_q[6:0] == 7'b0001011 && mem_rdata_q[31:25] == 7'b0000101 && ENABLE_IRQ && ENABLE_IRQ_TIMER;
+			instr_csr <= ENABLE_IRQ && mem_rdata_q[6:0] == 7'b1110011 && mem_rdata_q[13:12] != 2'b00 && |{
+				mem_rdata_q[31:20] == 12'h300,
+				mem_rdata_q[31:20] == 12'h301,
+				mem_rdata_q[31:20] == 12'h304,
+				mem_rdata_q[31:20] == 12'h305,
+				mem_rdata_q[31:20] == 12'h340,
+				mem_rdata_q[31:20] == 12'h341,
+				mem_rdata_q[31:20] == 12'h342,
+				mem_rdata_q[31:20] == 12'h343,
+				mem_rdata_q[31:20] == 12'h344,
+				(mem_rdata_q[31:22] == 10'b1111000100 && mem_rdata_q[21:20] != 2'b00 || mem_rdata_q[31:20] == 12'hf14) &&
+						mem_rdata_q[13:12] != 2'b01 && !mem_rdata_q[19:15]
+			};
 
 			is_slli_srli_srai <= is_alu_reg_imm && |{
 				mem_rdata_q[14:12] == 3'b001 && mem_rdata_q[31:25] == 7'b0000000,
@@ -1284,7 +1288,6 @@ module picorv32 #(
 	localparam cpu_state_ldmem  = 8'b00000001;
 
 	reg [7:0] cpu_state;
-	reg [1:0] irq_state;
 
 	`FORMAL_KEEP reg [127:0] dbg_ascii_state;
 
@@ -1322,8 +1325,8 @@ module picorv32 #(
 	reg [3:0] pcpi_timeout_counter;
 	reg pcpi_timeout;
 
-	reg [31:0] next_irq_pending;
 	reg do_waitirq;
+	reg [31:0] csr_op1, csr_rval, csr_wval;
 
 	reg [31:0] alu_out, alu_out_q;
 	reg alu_out_0, alu_out_0_q;
@@ -1403,7 +1406,7 @@ module picorv32 #(
 		clear_prefetched_high_word = clear_prefetched_high_word_q;
 		if (!prefetched_high_word)
 			clear_prefetched_high_word = 0;
-		if (latched_branch || irq_state || !resetn)
+		if (latched_branch || trap_entry || !resetn)
 			clear_prefetched_high_word = COMPRESSED_ISA;
 	end
 
@@ -1426,14 +1429,6 @@ module picorv32 #(
 				end
 				latched_store && !latched_branch: begin
 					cpuregs_wrdata = latched_stalu ? alu_out_q : reg_out;
-					cpuregs_write = 1;
-				end
-				ENABLE_IRQ && irq_state[0]: begin
-					cpuregs_wrdata = reg_next_pc | latched_compr;
-					cpuregs_write = 1;
-				end
-				ENABLE_IRQ && irq_state[1]: begin
-					cpuregs_wrdata = irq_pending & ~irq_mask;
 					cpuregs_write = 1;
 				end
 			endcase
@@ -1504,9 +1499,19 @@ module picorv32 #(
 	end
 `endif
 
-	assign launch_next_insn = cpu_state == cpu_state_fetch && decoder_trigger && (!ENABLE_IRQ || irq_delay || irq_active || !(irq_pending & ~irq_mask));
+	assign launch_next_insn = cpu_state == cpu_state_fetch && decoder_trigger &&
+			(!ENABLE_IRQ || !(trap_pending || (mstatus_mie && |(mip & mie))));
 
 	assign sleep = do_waitirq && !mem_valid;
+
+	reg [4:0] irq_enc;
+	integer irq_i;
+	always @* begin
+		irq_enc = 0;
+		for (irq_i = 31; irq_i >= 0; irq_i = irq_i - 1)
+			if (mip[irq_i] && mie[irq_i])
+				irq_enc = irq_i[4:0];
+	end
 
 	always @(posedge clk) begin
 		trap <= 0;
@@ -1546,12 +1551,6 @@ module picorv32 #(
 			count_instr <= 'bx;
 		end
 
-		next_irq_pending = ENABLE_IRQ ? irq_pending & LATCHED_IRQ : 'bx;
-
-		if (ENABLE_IRQ && ENABLE_IRQ_TIMER && timer) begin
-			timer <= timer - 1;
-		end
-
 		decoder_trigger <= mem_do_rinst && mem_done;
 		decoder_trigger_q <= decoder_trigger;
 		decoder_pseudo_trigger <= 0;
@@ -1579,12 +1578,16 @@ module picorv32 #(
 			pcpi_valid <= 0;
 			pcpi_timeout <= 0;
 			irq_active <= 0;
-			irq_delay <= 0;
-			irq_mask <= ~0;
-			next_irq_pending = 0;
-			irq_state <= 0;
-			eoi <= 0;
-			timer <= 0;
+			trap_pending <= 0;
+			trap_entry <= 0;
+			mstatus_mie <= 0;
+			mstatus_mpie <= 0;
+			mie <= 0;
+			mtvec <= PROGADDR_IRQ;
+			mscratch <= 0;
+			mepc <= 0;
+			mcause_irq <= 0;
+			mcause_code <= 0;
 			fcsr_frm <= 0;
 			fcsr_fflags <= 0;
 			if (~STACKADDR) begin
@@ -1615,14 +1618,10 @@ module picorv32 #(
 					latched_store && !latched_branch: begin
 						`debug($display("ST_RD:  %2d 0x%08x", latched_rd, latched_stalu ? alu_out_q : reg_out);)
 					end
-					ENABLE_IRQ && irq_state[0]: begin
-						current_pc = PROGADDR_IRQ;
+					ENABLE_IRQ && trap_entry: begin
+						current_pc = mtvec;
 						irq_active <= 1;
 						mem_do_rinst <= 1;
-					end
-					ENABLE_IRQ && irq_state[1]: begin
-						eoi <= irq_pending & ~irq_mask;
-						next_irq_pending = next_irq_pending & irq_mask;
 					end
 				endcase
 
@@ -1649,20 +1648,24 @@ module picorv32 #(
 				latched_frd <= decoded_frd;
 				latched_compr <= compressed_instr;
 
-				if (ENABLE_IRQ && ((decoder_trigger && !irq_active && !irq_delay && |(irq_pending & ~irq_mask)) || irq_state)) begin
-					irq_state <=
-						irq_state == 2'b00 ? 2'b01 :
-						irq_state == 2'b01 ? 2'b10 : 2'b00;
+				if (ENABLE_IRQ && (trap_entry || (decoder_trigger && (trap_pending || (mstatus_mie && |(mip & mie)))))) begin
+					if (trap_entry)
+						trap_entry <= 0;
+					else begin
+						trap_entry <= 1;
+						trap_pending <= 0;
+						if (!trap_pending) begin
+							mepc <= current_pc;
+							mcause_irq <= 1;
+							mcause_code <= irq_enc;
+							mstatus_mpie <= mstatus_mie;
+							mstatus_mie <= 0;
+						end
+					end
 					latched_compr <= latched_compr;
-					if (ENABLE_IRQ_QREGS)
-						latched_rd <= irqregs_offset | irq_state[0];
-					else
-						latched_rd <= irq_state[0] ? 4 : 3;
 				end else
-				if (ENABLE_IRQ && (decoder_trigger || do_waitirq) && instr_waitirq) begin
-					if (irq_pending) begin
-						latched_store <= 1;
-						reg_out <= irq_pending;
+				if (ENABLE_IRQ && (decoder_trigger || do_waitirq) && instr_wfi) begin
+					if (|(mip & mie)) begin
 						reg_next_pc <= current_pc + (compressed_instr ? 2 : 4);
 						mem_do_rinst <= 1;
 					end else
@@ -1670,7 +1673,6 @@ module picorv32 #(
 				end else
 				if (decoder_trigger) begin
 					`debug($display("-- %-0t", $time);)
-					irq_delay <= irq_active;
 					reg_next_pc <= current_pc + (compressed_instr ? 2 : 4);
 					if (ENABLE_TRACE)
 						latched_trace <= 1;
@@ -1684,7 +1686,7 @@ module picorv32 #(
 						latched_branch <= 1;
 					end else begin
 						mem_do_rinst <= 0;
-						mem_do_prefetch <= !instr_jalr && !instr_retirq;
+						mem_do_prefetch <= !instr_jalr && !instr_mret;
 						cpu_state <= cpu_state_ld_rs1;
 					end
 				end
@@ -1716,11 +1718,16 @@ module picorv32 #(
 									latched_store <= pcpi_int_wr;
 									cpu_state <= cpu_state_fetch;
 								end else
-								if (CATCH_ILLINSN && (pcpi_timeout || instr_ecall_ebreak)) begin
+								if (CATCH_ILLINSN && (pcpi_timeout || instr_ecall || instr_ebreak)) begin
 									pcpi_valid <= 0;
 									`debug($display("EBREAK OR UNSUPPORTED INSN AT 0x%08x", reg_pc);)
-									if (ENABLE_IRQ && !irq_mask[irq_ebreak] && !irq_active) begin
-										next_irq_pending[irq_ebreak] = 1;
+									if (ENABLE_IRQ) begin
+										trap_pending <= 1;
+										mepc <= reg_pc;
+										mcause_irq <= 0;
+										mcause_code <= instr_ebreak ? 3 : instr_ecall ? 11 : 2;
+										mstatus_mpie <= mstatus_mie;
+										mstatus_mie <= 0;
 										cpu_state <= cpu_state_fetch;
 									end else
 										cpu_state <= cpu_state_trap;
@@ -1730,8 +1737,13 @@ module picorv32 #(
 							end
 						end else begin
 							`debug($display("EBREAK OR UNSUPPORTED INSN AT 0x%08x", reg_pc);)
-							if (ENABLE_IRQ && !irq_mask[irq_ebreak] && !irq_active) begin
-								next_irq_pending[irq_ebreak] = 1;
+							if (ENABLE_IRQ) begin
+								trap_pending <= 1;
+								mepc <= reg_pc;
+								mcause_irq <= 0;
+								mcause_code <= instr_ebreak ? 3 : instr_ecall ? 11 : 2;
+								mstatus_mpie <= mstatus_mie;
+								mstatus_mie <= 0;
 								cpu_state <= cpu_state_fetch;
 							end else
 								cpu_state <= cpu_state_trap;
@@ -1836,50 +1848,57 @@ module picorv32 #(
 							mem_do_rinst <= mem_do_prefetch;
 						cpu_state <= cpu_state_exec;
 					end
-					ENABLE_IRQ && ENABLE_IRQ_QREGS && instr_getq: begin
+					ENABLE_IRQ && instr_csr: begin
 						`debug($display("LD_RS1: %2d 0x%08x", decoded_rs1, cpuregs_rs1);)
-						reg_out <= cpuregs_rs1;
 						dbg_rs1val <= cpuregs_rs1;
 						dbg_rs1val_valid <= 1;
+						csr_op1 = mem_rdata_q[14] ? {27'b0, mem_rdata_q[19:15]} : cpuregs_rs1;
+						(* parallel_case, full_case *)
+						case (mem_rdata_q[31:20])
+							12'h300: csr_rval = {19'b0, 2'b11, 3'b0, mstatus_mpie, 3'b0, mstatus_mie, 3'b0};
+							12'h301: csr_rval = misa_value;
+							12'h304: csr_rval = mie;
+							12'h305: csr_rval = mtvec;
+							12'h340: csr_rval = mscratch;
+							12'h341: csr_rval = mepc;
+							12'h342: csr_rval = {mcause_irq, 26'b0, mcause_code};
+							12'h344: csr_rval = mip;
+							default: csr_rval = 0;
+						endcase
+						(* parallel_case, full_case *)
+						case (mem_rdata_q[13:12])
+							2'b01: csr_wval = csr_op1;
+							2'b10: csr_wval = csr_rval | csr_op1;
+							2'b11: csr_wval = csr_rval & ~csr_op1;
+						endcase
+						if (mem_rdata_q[13:12] == 2'b01 || mem_rdata_q[19:15] != 0) begin
+							case (mem_rdata_q[31:20])
+								12'h300: begin
+									mstatus_mie <= csr_wval[3];
+									mstatus_mpie <= csr_wval[7];
+								end
+								12'h304: mie <= csr_wval;
+								12'h305: mtvec <= {csr_wval[31:2], 2'b00};
+								12'h340: mscratch <= csr_wval;
+								12'h341: mepc <= {csr_wval[31:2], COMPRESSED_ISA && csr_wval[1], 1'b0};
+								12'h342: begin
+									mcause_irq <= csr_wval[31];
+									mcause_code <= csr_wval[4:0];
+								end
+								default: ; // misa/mtval/mip/ID regs: WARL, writes ignored
+							endcase
+						end
+						reg_out <= csr_rval;
 						latched_store <= 1;
 						cpu_state <= cpu_state_fetch;
 					end
-					ENABLE_IRQ && ENABLE_IRQ_QREGS && instr_setq: begin
-						`debug($display("LD_RS1: %2d 0x%08x", decoded_rs1, cpuregs_rs1);)
-						reg_out <= cpuregs_rs1;
-						dbg_rs1val <= cpuregs_rs1;
-						dbg_rs1val_valid <= 1;
-						latched_rd <= latched_rd | irqregs_offset;
-						latched_store <= 1;
-						cpu_state <= cpu_state_fetch;
-					end
-					ENABLE_IRQ && instr_retirq: begin
-						eoi <= 0;
+					ENABLE_IRQ && instr_mret: begin
 						irq_active <= 0;
 						latched_branch <= 1;
 						latched_store <= 1;
-						`debug($display("LD_RS1: %2d 0x%08x", decoded_rs1, cpuregs_rs1);)
-						reg_out <= CATCH_MISALIGN ? (cpuregs_rs1 & 32'h fffffffe) : cpuregs_rs1;
-						dbg_rs1val <= cpuregs_rs1;
-						dbg_rs1val_valid <= 1;
-						cpu_state <= cpu_state_fetch;
-					end
-					ENABLE_IRQ && instr_maskirq: begin
-						latched_store <= 1;
-						reg_out <= irq_mask;
-						`debug($display("LD_RS1: %2d 0x%08x", decoded_rs1, cpuregs_rs1);)
-						irq_mask <= cpuregs_rs1 | MASKED_IRQ;
-						dbg_rs1val <= cpuregs_rs1;
-						dbg_rs1val_valid <= 1;
-						cpu_state <= cpu_state_fetch;
-					end
-					ENABLE_IRQ && ENABLE_IRQ_TIMER && instr_timer: begin
-						latched_store <= 1;
-						reg_out <= timer;
-						`debug($display("LD_RS1: %2d 0x%08x", decoded_rs1, cpuregs_rs1);)
-						timer <= cpuregs_rs1;
-						dbg_rs1val <= cpuregs_rs1;
-						dbg_rs1val_valid <= 1;
+						reg_out <= mepc;
+						mstatus_mie <= mstatus_mpie;
+						mstatus_mpie <= 1;
 						cpu_state <= cpu_state_fetch;
 					end
 					|{is_lb_lh_lw_lbu_lhu, instr_flw} && !instr_trap: begin
@@ -1963,11 +1982,16 @@ module picorv32 #(
 							latched_store <= pcpi_int_wr;
 							cpu_state <= cpu_state_fetch;
 						end else
-						if (CATCH_ILLINSN && (pcpi_timeout || instr_ecall_ebreak)) begin
+						if (CATCH_ILLINSN && (pcpi_timeout || instr_ecall || instr_ebreak)) begin
 							pcpi_valid <= 0;
 							`debug($display("EBREAK OR UNSUPPORTED INSN AT 0x%08x", reg_pc);)
-							if (ENABLE_IRQ && !irq_mask[irq_ebreak] && !irq_active) begin
-								next_irq_pending[irq_ebreak] = 1;
+							if (ENABLE_IRQ) begin
+								trap_pending <= 1;
+								mepc <= reg_pc;
+								mcause_irq <= 0;
+								mcause_code <= instr_ebreak ? 3 : instr_ecall ? 11 : 2;
+								mstatus_mpie <= mstatus_mie;
+								mstatus_mie <= 0;
 								cpu_state <= cpu_state_fetch;
 							end else
 								cpu_state <= cpu_state_trap;
@@ -2108,37 +2132,33 @@ module picorv32 #(
 			end
 		endcase
 
-		if (ENABLE_IRQ) begin
-			next_irq_pending = next_irq_pending | irq;
-			if(ENABLE_IRQ_TIMER && timer)
-				if (timer - 1 == 0)
-					next_irq_pending[irq_timer] = 1;
-		end
-
 		if (CATCH_MISALIGN && resetn && (mem_do_rdata || mem_do_wdata)) begin
-			if (mem_wordsize == 0 && reg_op1[1:0] != 0) begin
-				`debug($display("MISALIGNED WORD: 0x%08x", reg_op1);)
-				if (ENABLE_IRQ && !irq_mask[irq_buserror] && !irq_active) begin
-					next_irq_pending[irq_buserror] = 1;
-				end else
-					cpu_state <= cpu_state_trap;
-			end
-			if (mem_wordsize == 1 && reg_op1[0] != 0) begin
-				`debug($display("MISALIGNED HALFWORD: 0x%08x", reg_op1);)
-				if (ENABLE_IRQ && !irq_mask[irq_buserror] && !irq_active) begin
-					next_irq_pending[irq_buserror] = 1;
+			if ((mem_wordsize == 0 && reg_op1[1:0] != 0) || (mem_wordsize == 1 && reg_op1[0] != 0)) begin
+				`debug($display("MISALIGNED %-0s: 0x%08x", mem_wordsize ? "HALFWORD" : "WORD", reg_op1);)
+				if (ENABLE_IRQ) begin
+					trap_pending <= 1;
+					mepc <= reg_pc;
+					mcause_irq <= 0;
+					mcause_code <= mem_do_wdata ? 6 : 4;
+					mstatus_mpie <= mstatus_mie;
+					mstatus_mie <= 0;
 				end else
 					cpu_state <= cpu_state_trap;
 			end
 		end
 		if (CATCH_MISALIGN && resetn && mem_do_rinst && (COMPRESSED_ISA ? reg_pc[0] : |reg_pc[1:0])) begin
 			`debug($display("MISALIGNED INSTRUCTION: 0x%08x", reg_pc);)
-			if (ENABLE_IRQ && !irq_mask[irq_buserror] && !irq_active) begin
-				next_irq_pending[irq_buserror] = 1;
+			if (ENABLE_IRQ) begin
+				trap_pending <= 1;
+				mepc <= reg_pc;
+				mcause_irq <= 0;
+				mcause_code <= 0;
+				mstatus_mpie <= mstatus_mie;
+				mstatus_mie <= 0;
 			end else
 				cpu_state <= cpu_state_trap;
 		end
-		if (!CATCH_ILLINSN && decoder_trigger_q && !decoder_pseudo_trigger_q && instr_ecall_ebreak) begin
+		if (!CATCH_ILLINSN && decoder_trigger_q && !decoder_pseudo_trigger_q && (instr_ecall || instr_ebreak)) begin
 			cpu_state <= cpu_state_trap;
 		end
 
@@ -2155,8 +2175,6 @@ module picorv32 #(
 			mem_do_rdata <= 1;
 		if (set_mem_do_wdata)
 			mem_do_wdata <= 1;
-
-		irq_pending <= next_irq_pending & ~MASKED_IRQ;
 
 		if (!CATCH_MISALIGN) begin
 			if (COMPRESSED_ISA) begin
@@ -2198,7 +2216,7 @@ module picorv32 #(
 			dbg_irq_call <= 0;
 			dbg_irq_enter <= dbg_irq_call;
 		end else
-		if (irq_state == 1) begin
+		if (trap_entry) begin
 			dbg_irq_call <= 1;
 			dbg_irq_ret <= next_pc;
 		end
@@ -2207,7 +2225,7 @@ module picorv32 #(
 			rvfi_rd_addr <= 0;
 			rvfi_rd_wdata <= 0;
 		end else
-		if (cpuregs_write && !irq_state) begin
+		if (cpuregs_write && !trap_entry) begin
 `ifdef PICORV32_TESTBUG_003
 			rvfi_rd_addr <= latched_rd ^ 1;
 `else
@@ -2223,21 +2241,6 @@ module picorv32 #(
 			rvfi_rd_addr <= 0;
 			rvfi_rd_wdata <= 0;
 		end
-
-		casez (dbg_insn_opcode)
-			32'b 0000000_?????_000??_???_?????_0001011: begin // getq
-				rvfi_rs1_addr <= 0;
-				rvfi_rs1_rdata <= 0;
-			end
-			32'b 0000001_?????_?????_???_000??_0001011: begin // setq
-				rvfi_rd_addr <= 0;
-				rvfi_rd_wdata <= 0;
-			end
-			32'b 0000010_?????_00000_???_00000_0001011: begin // retirq
-				rvfi_rs1_addr <= 0;
-				rvfi_rs1_rdata <= 0;
-			end
-		endcase
 
 		if (!dbg_irq_call) begin
 			if (dbg_mem_instr) begin
@@ -2728,12 +2731,8 @@ module picorv32_axi #(
 	parameter [ 0:0] ENABLE_DIV = 0,
 	parameter [ 0:0] ENABLE_RV32F = 0,
 	parameter [ 0:0] ENABLE_IRQ = 0,
-	parameter [ 0:0] ENABLE_IRQ_QREGS = 1,
-	parameter [ 0:0] ENABLE_IRQ_TIMER = 1,
 	parameter [ 0:0] ENABLE_TRACE = 0,
 	parameter [ 0:0] REGS_INIT_ZERO = 0,
-	parameter [31:0] MASKED_IRQ = 32'h 0000_0000,
-	parameter [31:0] LATCHED_IRQ = 32'h ffff_ffff,
 	parameter [31:0] PROGADDR_RESET = 32'h 0000_0000,
 	parameter [31:0] PROGADDR_IRQ = 32'h 0000_0010,
 	parameter [31:0] STACKADDR = 32'h ffff_ffff
@@ -2778,7 +2777,6 @@ module picorv32_axi #(
 
 	// IRQ interface
 	input  [31:0] irq,
-	output [31:0] eoi,
 
 `ifdef RISCV_FORMAL
 	output        rvfi_valid,
@@ -2861,12 +2859,8 @@ module picorv32_axi #(
 		.ENABLE_DIV          (ENABLE_DIV          ),
 		.ENABLE_RV32F        (ENABLE_RV32F        ),
 		.ENABLE_IRQ          (ENABLE_IRQ          ),
-		.ENABLE_IRQ_QREGS    (ENABLE_IRQ_QREGS    ),
-		.ENABLE_IRQ_TIMER    (ENABLE_IRQ_TIMER    ),
 		.ENABLE_TRACE        (ENABLE_TRACE        ),
 		.REGS_INIT_ZERO      (REGS_INIT_ZERO      ),
-		.MASKED_IRQ          (MASKED_IRQ          ),
-		.LATCHED_IRQ         (LATCHED_IRQ         ),
 		.PROGADDR_RESET      (PROGADDR_RESET      ),
 		.PROGADDR_IRQ        (PROGADDR_IRQ        ),
 		.STACKADDR           (STACKADDR           )
@@ -2894,7 +2888,6 @@ module picorv32_axi #(
 		.pcpi_ready(pcpi_ready),
 
 		.irq(irq),
-		.eoi(eoi),
 
 `ifdef RISCV_FORMAL
 		.rvfi_valid    (rvfi_valid    ),
@@ -3030,12 +3023,8 @@ module picorv32_wb #(
 	parameter [ 0:0] ENABLE_DIV = 0,
 	parameter [ 0:0] ENABLE_RV32F = 0,
 	parameter [ 0:0] ENABLE_IRQ = 0,
-	parameter [ 0:0] ENABLE_IRQ_QREGS = 1,
-	parameter [ 0:0] ENABLE_IRQ_TIMER = 1,
 	parameter [ 0:0] ENABLE_TRACE = 0,
 	parameter [ 0:0] REGS_INIT_ZERO = 0,
-	parameter [31:0] MASKED_IRQ = 32'h 0000_0000,
-	parameter [31:0] LATCHED_IRQ = 32'h ffff_ffff,
 	parameter [31:0] PROGADDR_RESET = 32'h 0000_0000,
 	parameter [31:0] PROGADDR_IRQ = 32'h 0000_0010,
 	parameter [31:0] STACKADDR = 32'h ffff_ffff
@@ -3068,7 +3057,6 @@ module picorv32_wb #(
 
 	// IRQ interface
 	input  [31:0] irq,
-	output [31:0] eoi,
 
 `ifdef RISCV_FORMAL
 	output        rvfi_valid,
@@ -3129,12 +3117,8 @@ module picorv32_wb #(
 		.ENABLE_DIV          (ENABLE_DIV          ),
 		.ENABLE_RV32F        (ENABLE_RV32F        ),
 		.ENABLE_IRQ          (ENABLE_IRQ          ),
-		.ENABLE_IRQ_QREGS    (ENABLE_IRQ_QREGS    ),
-		.ENABLE_IRQ_TIMER    (ENABLE_IRQ_TIMER    ),
 		.ENABLE_TRACE        (ENABLE_TRACE        ),
 		.REGS_INIT_ZERO      (REGS_INIT_ZERO      ),
-		.MASKED_IRQ          (MASKED_IRQ          ),
-		.LATCHED_IRQ         (LATCHED_IRQ         ),
 		.PROGADDR_RESET      (PROGADDR_RESET      ),
 		.PROGADDR_IRQ        (PROGADDR_IRQ        ),
 		.STACKADDR           (STACKADDR           )
@@ -3162,7 +3146,6 @@ module picorv32_wb #(
 		.pcpi_ready(pcpi_ready),
 
 		.irq(irq),
-		.eoi(eoi),
 
 `ifdef RISCV_FORMAL
 		.rvfi_valid    (rvfi_valid    ),
