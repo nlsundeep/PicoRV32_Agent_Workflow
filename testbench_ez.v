@@ -12,11 +12,16 @@ module testbench #(
 	parameter [ 0:0] RV32F_MEM_TEST = 0,
 	parameter [ 0:0] RV32F_MOVE_TEST = 0,
 	parameter [ 0:0] RV32F_SGNJ_TEST = 0,
-	parameter [ 0:0] RV32F_MINMAX_TEST = 0
+	parameter [ 0:0] RV32F_MINMAX_TEST = 0,
+	parameter [ 0:0] WFI_TEST = 0
 );
 	reg clk = 1;
 	reg resetn = 0;
 	wire trap;
+	reg [31:0] irq = 0;
+	wire sleep;
+	integer wfi_sleep_cycles = 0;
+	reg wfi_woken = 0;
 
 	always #5 clk = ~clk;
 
@@ -38,6 +43,8 @@ module testbench #(
 			$display("RV32F SGNJ TEST TIMEOUT");
 		if (RV32F_MINMAX_TEST)
 			$display("RV32F MINMAX TEST TIMEOUT");
+		if (WFI_TEST)
+			$display("WFI TEST TIMEOUT");
 		$finish;
 	end
 
@@ -61,7 +68,8 @@ module testbench #(
 	end
 
 	picorv32 #(
-		.ENABLE_RV32F(RV32F_TEST || RV32F_MEM_TEST || RV32F_MOVE_TEST || RV32F_SGNJ_TEST || RV32F_MINMAX_TEST)
+		.ENABLE_RV32F(RV32F_TEST || RV32F_MEM_TEST || RV32F_MOVE_TEST || RV32F_SGNJ_TEST || RV32F_MINMAX_TEST),
+		.ENABLE_IRQ(WFI_TEST)
 	) uut (
 		.clk         (clk        ),
 		.resetn      (resetn     ),
@@ -72,7 +80,9 @@ module testbench #(
 		.mem_addr    (mem_addr   ),
 		.mem_wdata   (mem_wdata  ),
 		.mem_wstrb   (mem_wstrb  ),
-		.mem_rdata   (mem_rdata  )
+		.mem_rdata   (mem_rdata  ),
+		.irq         (irq        ),
+		.sleep       (sleep      )
 	);
 
 	reg [31:0] memory [0:255];
@@ -81,7 +91,11 @@ module testbench #(
 	initial begin
 		for (i = 0; i < 256; i = i+1)
 			memory[i] = 0;
-		if (RV32F_MOVE_TEST) begin
+		if (WFI_TEST) begin
+			memory[0] = 32'h 10500073; //       wfi
+			memory[1] = 32'h 02a00113; //       addi    x2,x0,42
+			memory[2] = 32'h 00100073; //       ebreak
+		end else if (RV32F_MOVE_TEST) begin
 			memory[0] = 32'h 123450b7; //       lui     x1,0x12345
 			memory[1] = 32'h 67808093; //       addi    x1,x1,0x678
 			memory[2] = 32'h f00081d3; //       fmv.w.x f3,x1
@@ -144,6 +158,32 @@ module testbench #(
 	end
 
 	always @(posedge clk) begin
+		irq <= 0;
+		if (WFI_TEST && resetn) begin
+			if (sleep)
+				wfi_sleep_cycles <= wfi_sleep_cycles + 1;
+			else if (!wfi_woken)
+				wfi_sleep_cycles <= 0;
+			if (sleep && wfi_sleep_cycles == 20) begin
+				irq <= 32'h 00000008;
+				wfi_woken <= 1;
+			end
+		end
+	end
+
+	always @(posedge clk) begin
+		if (WFI_TEST && trap) begin
+			// wfi must sleep >=20 consecutive quiesced cycles (sleep implies
+			// !mem_valid by construction), wake on irq[3], resume: x2=42, ebreak
+			if (!wfi_woken || uut.cpuregs[2] !== 32'h 0000002a) begin
+				$display("WFI TEST FAILED");
+				$display("woken=%b sleep_cycles=%0d x2=%08x (exp 0000002a)",
+				         wfi_woken, wfi_sleep_cycles, uut.cpuregs[2]);
+			end else begin
+				$display("WFI TEST PASSED");
+			end
+			$finish;
+		end
 		if (RV32F_MINMAX_TEST && trap) begin
 			// fmin.s f3,f1,f2: min(+1.0,-2.0) => -2.0 = 0xc0000000
 			// fmax.s f4,f1,f2: max(+1.0,-2.0) => +1.0 = 0x3f800000

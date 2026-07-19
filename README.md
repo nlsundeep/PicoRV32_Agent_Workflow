@@ -283,6 +283,14 @@ PCPI core.
 Set this to 1 to enable IRQs. (see "Custom Instructions for IRQ Handling" below
 for a discussion of IRQs)
 
+When IRQs are enabled the core also implements the standard RISC-V `wfi`
+instruction (see "wfi" under "Custom Instructions for IRQ Handling" below).
+While the core is waiting for an interrupt, the `sleep` output is high and
+no memory transaction is in flight or will be issued, so external logic may
+gate the clock. Note that interrupt sampling requires the clock: a gated
+clock must be re-enabled by external logic (e.g. on the interrupt edge)
+for the core to wake up.
+
 #### ENABLE_IRQ_QREGS (default = 1)
 
 Set this to 0 to disable support for the `getq` and `setq` instructions. Without
@@ -610,6 +618,15 @@ is written to `rd`.
 Example:
 
     waitirq x1
+
+#### wfi
+
+The standard RISC-V `wfi` instruction (encoding `0x10500073`) is supported
+when ENABLE_IRQ is set. Like `waitirq` it pauses execution until an
+interrupt becomes pending, but it writes no destination register (rd is the
+hardwired x0). While the processor is waiting, the `sleep` output is
+asserted (see ENABLE_IRQ above). With ENABLE_IRQ = 0 the `wfi` instruction
+traps as an illegal instruction, as before.
 
 #### timer
 

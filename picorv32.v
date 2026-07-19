@@ -90,6 +90,7 @@ module picorv32 #(
 ) (
 	input clk, resetn,
 	output reg trap,
+	output sleep,
 
 	output reg        mem_valid,
 	output reg        mem_instr,
@@ -918,7 +919,8 @@ module picorv32 #(
 			instr_jal     <= mem_rdata_latched[6:0] == 7'b1101111;
 			instr_jalr    <= mem_rdata_latched[6:0] == 7'b1100111 && mem_rdata_latched[14:12] == 3'b000;
 			instr_retirq  <= mem_rdata_latched[6:0] == 7'b0001011 && mem_rdata_latched[31:25] == 7'b0000010 && ENABLE_IRQ;
-			instr_waitirq <= mem_rdata_latched[6:0] == 7'b0001011 && mem_rdata_latched[31:25] == 7'b0000100 && ENABLE_IRQ;
+			instr_waitirq <= (mem_rdata_latched[6:0] == 7'b0001011 && mem_rdata_latched[31:25] == 7'b0000100 ||
+			                  mem_rdata_latched == 32'h 1050_0073) && ENABLE_IRQ;
 
 			is_beq_bne_blt_bge_bltu_bgeu <= mem_rdata_latched[6:0] == 7'b1100011;
 			is_lb_lh_lw_lbu_lhu          <= mem_rdata_latched[6:0] == 7'b0000011;
@@ -1503,6 +1505,8 @@ module picorv32 #(
 `endif
 
 	assign launch_next_insn = cpu_state == cpu_state_fetch && decoder_trigger && (!ENABLE_IRQ || irq_delay || irq_active || !(irq_pending & ~irq_mask));
+
+	assign sleep = do_waitirq && !mem_valid;
 
 	always @(posedge clk) begin
 		trap <= 0;
@@ -2736,6 +2740,7 @@ module picorv32_axi #(
 ) (
 	input clk, resetn,
 	output trap,
+	output sleep,
 
 	// AXI4-lite master memory interface
 
@@ -2869,6 +2874,7 @@ module picorv32_axi #(
 		.clk      (clk   ),
 		.resetn   (resetn),
 		.trap     (trap  ),
+		.sleep    (sleep ),
 
 		.mem_valid(mem_valid),
 		.mem_addr (mem_addr ),
@@ -3035,6 +3041,7 @@ module picorv32_wb #(
 	parameter [31:0] STACKADDR = 32'h ffff_ffff
 ) (
 	output trap,
+	output sleep,
 
 	// Wishbone interfaces
 	input wb_rst_i,
@@ -3135,6 +3142,7 @@ module picorv32_wb #(
 		.clk      (clk   ),
 		.resetn   (resetn),
 		.trap     (trap  ),
+		.sleep    (sleep ),
 
 		.mem_valid(mem_valid),
 		.mem_addr (mem_addr ),
